@@ -1,0 +1,5 @@
+# NOTE: The Muse GitHub App lacks `workflows` permission, so this CI
+# workflow ships here instead of .github/workflows/. To activate CI, move
+# this file to .github/workflows/python-app.yml in one commit (replacing
+# the old workflow) — no other changes needed.
+#

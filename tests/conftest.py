@@ -1,122 +1,112 @@
 """
 Pytest configuration and fixtures for RSMate tests.
+
+Two tiers:
+- Unit tests use FakeRedshift (tests/fakes.py) and need no database.
+- Integration tests use the Postgres "Redshift emulator" (see
+  docker-compose.yml). When no emulator is reachable they are skipped,
+  unless RSMATE_REQUIRE_EMULATOR=1 (set in CI) -- then unreachable means
+  failure, so CI can never silently go green without running them.
 """
 import os
+import sys
+import time
+
 import pytest
-import psycopg2
-from psycopg2 import sql
-from helpers.session_helper import sess_store_obj, sess_get_obj
-from redshift.database import RSDatabase
-from cryptography.fernet import Fernet
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fakes import FakeRedshift  # noqa: E402
+
+from redshift.database import Redshift  # noqa: E402
+
+
+def emulator_params():
+    return dict(
+        host=os.getenv("REDSHIFT_HOST", "localhost"),
+        port=int(os.getenv("REDSHIFT_PORT", "5439")),
+        database=os.getenv("REDSHIFT_DB", "dev"),
+        user=os.getenv("REDSHIFT_USER", "admin"),
+        password=os.getenv("REDSHIFT_PASSWORD", "Admin123!"),
+    )
+
+
+@pytest.fixture
+def fake_rs():
+    """Recording FakeRedshift for SQL-generation unit tests."""
+    return FakeRedshift()
 
 
 @pytest.fixture(scope="session")
 def db_connection():
-    """
-    Fixture that provides a direct connection to the local PostgreSQL emulator.
-    Uses psycopg2 to connect to the Redshift emulator.
-    """
-    # Wait for the emulator to be ready
-    import time
-    max_retries = 30
-    retry_count = 0
-
-    while retry_count < max_retries:
+    """Direct psycopg2 connection to the Postgres emulator."""
+    psycopg2 = pytest.importorskip("psycopg2")
+    params = emulator_params()
+    # CI starts the emulator as a service with a healthcheck, but give it
+    # a few seconds anyway. Locally, fail fast and skip.
+    wait = int(os.getenv("RSMATE_EMULATOR_WAIT", "10"))
+    deadline = time.time() + wait
+    last_error = None
+    while True:
         try:
             conn = psycopg2.connect(
-                host=os.getenv("REDSHIFT_HOST", "localhost"),
-                port=int(os.getenv("REDSHIFT_PORT", "5439")),
-                database=os.getenv("REDSHIFT_DB", "dev"),
-                user=os.getenv("REDSHIFT_USER", "admin"),
-                password=os.getenv("REDSHIFT_PASSWORD", "Admin123!"),
+                connect_timeout=2,
+                options="-c search_path=public,pg_catalog",
+                **params,
             )
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1")
-            cursor.close()
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT 1")
             break
-        except psycopg2.OperationalError:
-            retry_count += 1
-            if retry_count >= max_retries:
-                raise RuntimeError(f"Could not connect to emulator after {max_retries} retries")
+        except Exception as e:  # psycopg2.OperationalError and friends
+            last_error = e
+            if time.time() >= deadline:
+                msg = (
+                    f"Redshift emulator not reachable at "
+                    f"{params['host']}:{params['port']} ({last_error}). "
+                    f"Start it with: docker compose up -d"
+                )
+                if os.getenv("RSMATE_REQUIRE_EMULATOR") == "1":
+                    raise RuntimeError(msg)
+                pytest.skip(msg)
             time.sleep(1)
 
     yield conn
-
-    # Cleanup
     conn.close()
 
 
 @pytest.fixture(scope="function")
 def seeded_db(db_connection):
-    """
-    Fixture that ensures the database is seeded with test data.
-    Runs before each test and optionally cleans up afterward.
-    """
+    """Emulator connection with fixtures applied; verifies schema exists."""
     cursor = db_connection.cursor()
-
-    # Verify that the schema was initialized
     cursor.execute(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = '_pg_users')"
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+        "WHERE table_name = '_pg_users')"
     )
     schema_exists = cursor.fetchone()[0]
-
-    if not schema_exists:
-        raise RuntimeError("Database schema not initialized. Check docker-compose setup.")
-
     cursor.close()
+    if not schema_exists:
+        raise RuntimeError(
+            "Emulator schema not initialized. Apply tests/fixtures/"
+            "init_schema.sql and seed_data.sql (docker compose does this "
+            "automatically on first start)."
+        )
     yield db_connection
-
-    # Optional: Clean up test data (not strictly necessary for unit tests)
-    # For integration tests, you may want to preserve data between tests
-
-
-@pytest.fixture(scope="function")
-def mock_session(db_connection):
-    """
-    Fixture that provides a fake session dictionary with encrypted connection info.
-    The connection points to the local emulator.
-    """
-    # Generate Fernet key if not set
-    fernet_key = os.getenv("RSMATE_FERNET_KEY")
-    if not fernet_key:
-        fernet_key = Fernet.generate_key().decode()
-
-    session = {
-        "redshift_host": os.getenv("REDSHIFT_HOST", "localhost"),
-        "redshift_port": int(os.getenv("REDSHIFT_PORT", "5439")),
-        "redshift_db": os.getenv("REDSHIFT_DB", "dev"),
-        "redshift_user": os.getenv("REDSHIFT_USER", "admin"),
-        "redshift_password": os.getenv("REDSHIFT_PASSWORD", "Admin123!"),
-        "redshift_cluster": "emulator",
-    }
-
-    return session
+    db_connection.rollback()
 
 
 @pytest.fixture
-def rs_database(mock_session):
+def rs_database():
+    """Real Redshift params object pointed at the emulator.
+
+    Note: redshift_connector speaks the Redshift wire protocol; the
+    emulator is plain Postgres, so integration tests query it via
+    psycopg2 (seeded_db) rather than through this object.
     """
-    Fixture that provides an RSDatabase instance connected to the emulator.
-    """
-    db = RSDatabase()
-    db.set_connection_params(
-        host=mock_session["redshift_host"],
-        port=mock_session["redshift_port"],
-        database=mock_session["redshift_db"],
-        user=mock_session["redshift_user"],
-        password=mock_session["redshift_password"],
-    )
-    yield db
-    # Cleanup: close connection
-    if hasattr(db, "cursor") and db.cursor:
-        db.cursor.close()
-    if hasattr(db, "connection") and db.connection:
-        db.connection.close()
+    p = emulator_params()
+    return Redshift(host=p["host"], port=p["port"], name=p["database"],
+                    user=p["user"], pwd=p["password"])
 
 
 @pytest.fixture
 def session_dict():
-    """
-    Fixture that provides a fresh session dictionary for testing session operations.
-    """
+    """Fresh session dictionary for session-helper tests."""
     return {}

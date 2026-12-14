@@ -1,8 +1,6 @@
 -- Redshift Emulator Schema for Local Testing
 -- This file creates system catalog views and tables that mimic Redshift's structure
 
--- Create custom data types and functions that Redshift uses
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
 -- Create pg_user_info view (mimics Redshift's pg_user_info system view)
 CREATE TABLE _pg_users (
@@ -13,13 +11,22 @@ CREATE TABLE _pg_users (
     usecanlogin BOOLEAN NOT NULL DEFAULT TRUE,
     usecreaterole BOOLEAN NOT NULL DEFAULT FALSE,
     valuntil TIMESTAMP WITHOUT TIME ZONE,
-    useconfig TEXT[]
+    useconfig TEXT[],
+    usecatupd BOOLEAN NOT NULL DEFAULT FALSE,
+    useconnlimit INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE VIEW pg_user_info AS
-    SELECT usesysid, usename, usesuper, usecreatedb, usecanlogin, usecreaterole, valuntil, useconfig
+    SELECT usesysid, usename, usesuper, usecreatedb, usecanlogin, usecreaterole,
+           valuntil, useconfig, usecatupd, useconnlimit
     FROM _pg_users
     ORDER BY usesysid;
+
+-- pg_user (used by GET_GROUP_USERS). NOTE: tests connect with
+-- search_path=public,pg_catalog so this view and pg_group below shadow
+-- the real pg_catalog relations, like Redshift's catalog does.
+CREATE VIEW pg_user AS
+    SELECT usesysid, usename FROM _pg_users;
 
 -- Create svv_roles view (mimics Redshift's role system view)
 CREATE TABLE _svv_roles (
@@ -27,11 +34,12 @@ CREATE TABLE _svv_roles (
     role_name TEXT NOT NULL UNIQUE,
     super BOOLEAN NOT NULL DEFAULT FALSE,
     create_db BOOLEAN NOT NULL DEFAULT FALSE,
-    create_user BOOLEAN NOT NULL DEFAULT FALSE
+    create_user BOOLEAN NOT NULL DEFAULT FALSE,
+    role_owner TEXT NOT NULL DEFAULT 'admin'
 );
 
 CREATE VIEW svv_roles AS
-    SELECT role_id, role_name, super, create_db, create_user
+    SELECT role_id, role_name, super, create_db, create_user, role_owner
     FROM _svv_roles
     ORDER BY role_id;
 
@@ -65,16 +73,32 @@ CREATE TABLE _user_group_membership (
     FOREIGN KEY (group_id) REFERENCES _pg_groups(grosysid) ON DELETE CASCADE
 );
 
--- Create svv_role_grants view
+-- Nested role grants (role granted to another role)
+CREATE TABLE _role_nested_grants (
+    role_id INTEGER NOT NULL REFERENCES _svv_roles(role_id) ON DELETE CASCADE,
+    granted_role_id INTEGER NOT NULL REFERENCES _svv_roles(role_id) ON DELETE CASCADE,
+    PRIMARY KEY (role_id, granted_role_id)
+);
+
+-- Create svv_role_grants view. The app reads granted_role_name for nested
+-- roles (GET_ROLE_NESTED_ROLES); member_* columns cover user grants.
 CREATE VIEW svv_role_grants AS
-    SELECT rg.role_id, rg.member_id, u.usename as member_name, r.role_name
+    SELECT rg.role_id, rg.member_id, u.usename AS member_name, r.role_name,
+           NULL::TEXT AS granted_role_name
     FROM _role_grants rg
     JOIN _pg_users u ON u.usesysid = rg.member_id
-    JOIN _svv_roles r ON r.role_id = rg.role_id;
+    JOIN _svv_roles r ON r.role_id = rg.role_id
+    UNION ALL
+    SELECT ng.role_id, NULL::INTEGER, NULL::TEXT, r.role_name,
+           gr.role_name AS granted_role_name
+    FROM _role_nested_grants ng
+    JOIN _svv_roles r ON r.role_id = ng.role_id
+    JOIN _svv_roles gr ON gr.role_id = ng.granted_role_id;
 
 -- Create svv_user_grants view (users granted to roles)
 CREATE VIEW svv_user_grants AS
-    SELECT rg.role_id, rg.member_id as user_id, u.usename, r.role_name
+    SELECT rg.role_id, rg.member_id as user_id, u.usename,
+           u.usename AS user_name, r.role_name
     FROM _role_grants rg
     JOIN _pg_users u ON u.usesysid = rg.member_id
     JOIN _svv_roles r ON r.role_id = rg.role_id;
@@ -107,9 +131,60 @@ CREATE TABLE _svv_relation_privileges (
     PRIMARY KEY (schema_id, table_id, grantee, privilege_type)
 );
 
+-- Column shape matches the app's privilege queries (namespace_name,
+-- relation_name, identity_*, admin_option) while keeping the legacy
+-- emulator columns for older tests.
 CREATE VIEW svv_relation_privileges AS
-    SELECT schema_id, schema_name, table_id, table_name, grantee, privilege_type, is_grantable
+    SELECT schema_id, schema_name, table_id, table_name, grantee,
+           privilege_type, is_grantable,
+           schema_name AS namespace_name,
+           table_name AS relation_name,
+           is_grantable AS admin_option,
+           'user'::TEXT AS identity_type,
+           grantee AS identity_name,
+           (SELECT usesysid FROM _pg_users u WHERE u.usename = grantee)
+               AS identity_id
     FROM _svv_relation_privileges;
+
+-- Modern SVV catalog views the app queries, derived from seed tables.
+CREATE VIEW svv_all_schemas AS
+    SELECT 'dev'::TEXT AS database_name, schema_name FROM _schema_info;
+
+CREATE VIEW svv_tables AS
+    SELECT 'dev'::TEXT AS table_catalog, si.schema_name AS table_schema,
+           rt.relname AS table_name,
+           CASE rt.relkind WHEN 'v' THEN 'VIEW' ELSE 'BASE TABLE' END
+               AS table_type
+    FROM _relation_types rt
+    JOIN _schema_info si ON si.schema_id = rt.relnamespace
+    WHERE rt.relkind IN ('r', 'v');
+
+CREATE VIEW svv_redshift_functions AS
+    SELECT 'dev'::TEXT AS database_name, si.schema_name,
+           rt.relname AS function_name,
+           'REGULAR FUNCTION'::TEXT AS function_type
+    FROM _relation_types rt
+    JOIN _schema_info si ON si.schema_id = rt.relnamespace
+    WHERE rt.relkind = 'f';
+
+CREATE VIEW svv_function_privileges AS
+    SELECT NULL::TEXT AS namespace_name, NULL::TEXT AS function_name,
+           NULL::TEXT AS privilege_type, FALSE AS admin_option,
+           NULL::TEXT AS identity_type, NULL::TEXT AS identity_name
+    WHERE FALSE;
+
+CREATE VIEW svv_schema_privileges AS
+    SELECT NULL::TEXT AS namespace_name, NULL::TEXT AS privilege_type,
+           FALSE AS admin_option, NULL::INTEGER AS identity_id,
+           NULL::TEXT AS identity_name, NULL::TEXT AS identity_type
+    WHERE FALSE;
+
+CREATE VIEW svv_default_privileges AS
+    SELECT NULL::TEXT AS schema_name, NULL::TEXT AS privilege_type,
+           FALSE AS admin_option, NULL::INTEGER AS owner_id,
+           NULL::TEXT AS owner_name, NULL::INTEGER AS grantee_id,
+           NULL::TEXT AS grantee_name, NULL::TEXT AS grantee_type
+    WHERE FALSE;
 
 -- Create user grants view (role/user privilege grants)
 CREATE TABLE _user_grants (

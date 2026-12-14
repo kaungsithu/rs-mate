@@ -1,8 +1,6 @@
+# RSMate runtime dependencies (Python 3.11+)
+# Pinned to versions verified to install and boot together.
 cryptography==44.0.2
-python_fasthtml==0.12.4
+python-fasthtml==0.15.3
 redshift_connector==2.1.5
-MonsterUI>=1.0.0
-requests>=2.28.0
-pytest>=7.0.0
-pytest-cov>=4.0.0
-psycopg2-binary>=2.9.0
+MonsterUI==1.0.48

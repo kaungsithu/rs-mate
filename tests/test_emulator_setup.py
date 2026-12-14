@@ -36,14 +36,15 @@ class TestSchemaInitialization:
         cursor.execute("""
             SELECT column_name
             FROM information_schema.columns
-            WHERE table_name = 'pg_user_info'
+            WHERE table_schema = 'public' AND table_name = 'pg_user_info'
             ORDER BY ordinal_position
         """)
         columns = [col[0] for col in cursor.fetchall()]
         cursor.close()
 
         expected_columns = ['usesysid', 'usename', 'usesuper', 'usecreatedb',
-                           'usecanlogin', 'usecreaterole', 'valuntil', 'useconfig']
+                           'usecanlogin', 'usecreaterole', 'valuntil', 'useconfig',
+                           'usecatupd', 'useconnlimit']
         assert columns == expected_columns
 
     def test_svv_roles_view_exists(self, seeded_db):
@@ -52,13 +53,14 @@ class TestSchemaInitialization:
         cursor.execute("""
             SELECT column_name
             FROM information_schema.columns
-            WHERE table_name = 'svv_roles'
+            WHERE table_schema = 'public' AND table_name = 'svv_roles'
             ORDER BY ordinal_position
         """)
         columns = [col[0] for col in cursor.fetchall()]
         cursor.close()
 
-        expected_columns = ['role_id', 'role_name', 'super', 'create_db', 'create_user']
+        expected_columns = ['role_id', 'role_name', 'super', 'create_db', 'create_user',
+                           'role_owner']
         assert columns == expected_columns
 
     def test_pg_group_view_exists(self, seeded_db):
@@ -67,7 +69,7 @@ class TestSchemaInitialization:
         cursor.execute("""
             SELECT column_name
             FROM information_schema.columns
-            WHERE table_name = 'pg_group'
+            WHERE table_schema = 'public' AND table_name = 'pg_group'
             ORDER BY ordinal_position
         """)
         columns = [col[0] for col in cursor.fetchall()]
@@ -82,13 +84,14 @@ class TestSchemaInitialization:
         cursor.execute("""
             SELECT column_name
             FROM information_schema.columns
-            WHERE table_name = 'svv_role_grants'
+            WHERE table_schema = 'public' AND table_name = 'svv_role_grants'
             ORDER BY ordinal_position
         """)
         columns = [col[0] for col in cursor.fetchall()]
         cursor.close()
 
-        expected_columns = ['role_id', 'member_id', 'member_name', 'role_name']
+        expected_columns = ['role_id', 'member_id', 'member_name', 'role_name',
+                           'granted_role_name']
         assert columns == expected_columns
 
     def test_svv_relation_privileges_view_exists(self, seeded_db):
@@ -97,14 +100,16 @@ class TestSchemaInitialization:
         cursor.execute("""
             SELECT column_name
             FROM information_schema.columns
-            WHERE table_name = 'svv_relation_privileges'
+            WHERE table_schema = 'public' AND table_name = 'svv_relation_privileges'
             ORDER BY ordinal_position
         """)
         columns = [col[0] for col in cursor.fetchall()]
         cursor.close()
 
         expected_columns = ['schema_id', 'schema_name', 'table_id', 'table_name',
-                           'grantee', 'privilege_type', 'is_grantable']
+                           'grantee', 'privilege_type', 'is_grantable',
+                           'namespace_name', 'relation_name', 'admin_option',
+                           'identity_type', 'identity_name', 'identity_id']
         assert columns == expected_columns
 
 

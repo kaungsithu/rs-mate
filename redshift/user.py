@@ -1,10 +1,17 @@
 import redshift.sql_queries as sql
-from redshift.database import Redshift
-from redshift.sanitize import validate_identifier, escape_literal
+from redshift.database import Redshift, record_error
+from redshift.sanitize import (
+    validate_identifier, escape_literal, validate_int,
+    validate_object_type, validate_privilege_type, validate_syslog_access,
+    assert_not_system_user, is_system_user,
+)
 from dataclasses import dataclass, field
 from typing import Optional, List
 
-# TODO: Groups and roles update might be overwriting each other values.
+# Groups and roles are saved independently (save_groups/save_roles each
+# diff only their own section against the DB, and the app merges the
+# refreshed section back into the session user without touching the
+# other), so editing one can no longer overwrite the other.
 @dataclass
 class RedshiftUser:
     user_name: str 
@@ -22,6 +29,10 @@ class RedshiftUser:
     groups: list = field(default_factory=list)
     roles: list = field(default_factory=list)
     privileges: List[dict] = field(default_factory=list)
+
+    @property
+    def is_system(self) -> bool:
+        return is_system_user(self.user_id, self.user_name)
 
     def update_fields(self, data: dict):
         if data:
@@ -49,7 +60,7 @@ class RedshiftUser:
 
             return cls.map_results(results, cols) if results else []
         except Exception as e: 
-            print(e)
+            record_error(rs, e)
             return []
 
     @classmethod
@@ -58,6 +69,7 @@ class RedshiftUser:
         try:
             # Validate and sanitize inputs
             user_name = validate_identifier(u.user_name)
+            assert_not_system_user(user_name=user_name)
             password = escape_literal(u.password)
 
             # Build the CREATE USER SQL statement
@@ -67,14 +79,16 @@ class RedshiftUser:
             create_sql += f" {'' if u.super_user else 'NO'}CREATEUSER"
             create_sql += f" {'' if u.can_create_db else 'NO'}CREATEDB"
 
-            if u.connection_limit and u.connection_limit > 0:
-                create_sql += f" CONNECTION LIMIT {u.connection_limit}"
+            if u.connection_limit:
+                limit = validate_int(u.connection_limit, 'connection_limit', minimum=1)
+                create_sql += f" CONNECTION LIMIT {limit}"
 
-            if u.session_timeout and u.session_timeout > 0:
-                create_sql += f" SESSION TIMEOUT {u.session_timeout}"
+            if u.session_timeout:
+                timeout = validate_int(u.session_timeout, 'session_timeout', minimum=1)
+                create_sql += f" SESSION TIMEOUT {timeout}"
 
             if u.syslog_access:
-                syslog = validate_identifier(u.syslog_access)
+                syslog = validate_syslog_access(u.syslog_access)
                 create_sql += f" SYSLOG ACCESS {syslog}"
 
             if u.password_expiry:
@@ -91,7 +105,7 @@ class RedshiftUser:
 
             return None
         except (ValueError, Exception) as e:
-            print(f"Error creating Redshift user: {e}")
+            record_error(rs, e)
             return None
 
     @staticmethod
@@ -136,7 +150,7 @@ class RedshiftUser:
                     
             return privileges
         except Exception as e:
-            print(f"Error getting privileges for user {user_name}: {e}")
+            record_error(rs, e)
             return []
 
     @staticmethod
@@ -218,24 +232,29 @@ class RedshiftUser:
                 expiry = escape_literal(upd_user.password_expiry.strip())
                 changes.append(f"VALID UNTIL {expiry}")
 
-        if ori_user.connection_limit != upd_user.connection_limit:
+        # 0 and None both mean UNLIMITED; don't emit a no-op ALTER.
+        if (ori_user.connection_limit or 0) != (upd_user.connection_limit or 0):
             if upd_user.connection_limit is None or upd_user.connection_limit == 0:
                 changes.append('CONNECTION LIMIT UNLIMITED')
             else:
-                changes.append(f"CONNECTION LIMIT {upd_user.connection_limit}")
+                limit = validate_int(upd_user.connection_limit,
+                                     'connection_limit', minimum=1)
+                changes.append(f"CONNECTION LIMIT {limit}")
 
         if ori_user.syslog_access != upd_user.syslog_access:
             if upd_user.syslog_access is None:
                 changes.append('SYSLOG ACCESS RESTRICTED')
             else:
-                syslog = validate_identifier(upd_user.syslog_access)
+                syslog = validate_syslog_access(upd_user.syslog_access)
                 changes.append(f'SYSLOG ACCESS {syslog}')
 
-        if ori_user.session_timeout != upd_user.session_timeout:
+        if (ori_user.session_timeout or 0) != (upd_user.session_timeout or 0):
             if upd_user.session_timeout is None or upd_user.session_timeout == 0:
                 changes.append('RESET SESSION TIMEOUT')
             else:
-                changes.append(f'SESSION TIMEOUT {upd_user.session_timeout}')
+                timeout = validate_int(upd_user.session_timeout,
+                                       'session_timeout', minimum=1)
+                changes.append(f'SESSION TIMEOUT {timeout}')
 
         if not changes:
             return ''  # No changes detected
@@ -246,11 +265,19 @@ class RedshiftUser:
     def update(self, rs: Redshift) -> bool:
         'Update user info in Redshift'
         try:
+            assert_not_system_user(self.user_id, self.user_name)
             ori_user = RedshiftUser.get_user(self.user_id, rs)
+            if ori_user is None:
+                record_error(rs, ValueError(
+                    f'User {self.user_name} (id {self.user_id}) not found'))
+                return False
+            assert_not_system_user(ori_user.user_id, ori_user.user_name)
             query = RedshiftUser.get_alt_user_sql(ori_user, self)
+            if not query:
+                return True  # nothing changed; send no SQL
             return rs.execute_cmd(query)
         except Exception as e:
-            print(f"Error updating redshift user: {e}")
+            record_error(rs, e)
             return False
 
 # ===== User Groups ===== 
@@ -262,13 +289,13 @@ class RedshiftUser:
             results = rs.execute_query(sql.GET_ALL_GROUPS)
             return [group[0] for group in results] if results else []
         except Exception as e:
-            print(e)
+            record_error(rs, e)
             return []
 
     @staticmethod
     def get_save_groups_sqls(user_name: str, ori_groups: list, upd_groups: list) -> list:
         changes = []
-        if ori_groups != upd_groups:
+        if set(ori_groups or []) != set(upd_groups or []):
             ori_group_set = set(ori_groups)
             upd_group_set = set(upd_groups)
 
@@ -276,24 +303,24 @@ class RedshiftUser:
             removed_groups = ori_group_set - upd_group_set
 
             user = validate_identifier(user_name)
-            for group in added_groups:
+            for group in sorted(added_groups):
                 group_name = validate_identifier(group)
                 changes.append(f'ALTER GROUP {group_name} ADD USER {user};')
-            for group in removed_groups:
+            for group in sorted(removed_groups):
                 group_name = validate_identifier(group)
                 changes.append(f'ALTER GROUP {group_name} DROP USER {user};')
 
-            if not changes:
-                return None  # No changes detected
             return changes
-        
+        return changes  # [] when nothing changed
+
     def save_groups(self, rs: Redshift) -> bool:
         try:
+            assert_not_system_user(self.user_id, self.user_name)
             ori_groups = RedshiftUser.get_user_groups(self.user_id, rs)
             queries = RedshiftUser.get_save_groups_sqls(self.user_name, ori_groups, self.groups)
-            return queries is None or all(map(rs.execute_cmd, queries))
+            return not queries or all(map(rs.execute_cmd, queries))
         except Exception as e:
-            print(f"error updating redshift user groups: {e}")
+            record_error(rs, e)
             return False
 
 # ===== User Roles =====
@@ -301,16 +328,16 @@ class RedshiftUser:
     def get_all_roles(rs: Redshift) -> list:
         'Get all roles available in Redshift'
         try:
-            results = rs.execute_query(sql.GET_ALL_ROLES, rs)
+            results = rs.execute_query(sql.GET_ALL_ROLES)
             return [role[1] for role in results] if results else []
         except Exception as e:
-            print(e)
+            record_error(rs, e)
             return []
 
     @staticmethod
     def get_save_roles_sqls(user_name: str, ori_roles: list, upd_roles: list) -> list:
         changes = []
-        if ori_roles != upd_roles:
+        if set(ori_roles or []) != set(upd_roles or []):
             ori_role_set = set(ori_roles)
             upd_role_set = set(upd_roles)
 
@@ -318,24 +345,24 @@ class RedshiftUser:
             removed_roles = ori_role_set - upd_role_set
 
             user = validate_identifier(user_name)
-            for role in added_roles:
+            for role in sorted(added_roles):
                 role_name = validate_identifier(role)
                 changes.append(f'GRANT ROLE {role_name} TO {user};')
-            for role in removed_roles:
+            for role in sorted(removed_roles):
                 role_name = validate_identifier(role)
                 changes.append(f'REVOKE ROLE {role_name} FROM {user};')
 
-            if not changes:
-                return None  # No changes detected
             return changes
-        
+        return changes  # [] when nothing changed
+
     def save_roles(self, rs: Redshift) -> bool:
         try:
+            assert_not_system_user(self.user_id, self.user_name)
             ori_roles = RedshiftUser.get_user_roles(self.user_id, rs)
             queries = RedshiftUser.get_save_roles_sqls(self.user_name, ori_roles, self.roles)
-            return queries is None or all(map(rs.execute_cmd, queries))
+            return not queries or all(map(rs.execute_cmd, queries))
         except Exception as e:
-            print(f"error updating redshift user roles: {e}")
+            record_error(rs, e)
             return False
             
     def delete(self, rs: Redshift) -> bool:
@@ -349,7 +376,8 @@ class RedshiftUser:
             bool: True if successful, False otherwise
         """
         try:
-            # Validate and sanitize username
+            # Server-side system-user guard (UI hiding is not enough)
+            assert_not_system_user(self.user_id, self.user_name)
             user_name = validate_identifier(self.user_name)
 
             # Delete user SQL
@@ -358,7 +386,47 @@ class RedshiftUser:
             # Execute SQL
             return rs.execute_cmd(delete_sql)
         except (ValueError, Exception) as e:
-            print(f"Error deleting user {self.user_name}: {e}")
+            record_error(rs, e)
+            return False
+
+
+    # ===== Password reset =====
+    @staticmethod
+    def validate_new_password(password, user_name: str = None) -> str:
+        """Redshift password rules (subset enforced client-side so the
+        admin gets a clear message instead of a cluster error):
+        8-64 chars, upper + lower + digit, not the username."""
+        if not isinstance(password, str) or not password:
+            raise ValueError('Password is required')
+        if '\0' in password:
+            raise ValueError('Password cannot contain null bytes')
+        if not 8 <= len(password) <= 64:
+            raise ValueError('Password must be 8-64 characters')
+        if not any(c.isupper() for c in password):
+            raise ValueError('Password must contain an uppercase letter')
+        if not any(c.islower() for c in password):
+            raise ValueError('Password must contain a lowercase letter')
+        if not any(c.isdigit() for c in password):
+            raise ValueError('Password must contain a digit')
+        if user_name and password.lower() == user_name.lower():
+            raise ValueError('Password cannot be the username')
+        return password
+
+    @staticmethod
+    def get_reset_password_sql(user_name: str, new_password: str) -> str:
+        user = validate_identifier(user_name)
+        RedshiftUser.validate_new_password(new_password, user_name)
+        return f"ALTER USER {user} PASSWORD {escape_literal(new_password)};"
+
+    def reset_password(self, new_password: str, rs: Redshift) -> bool:
+        """Reset this user's password (ALTER USER ... PASSWORD)."""
+        try:
+            assert_not_system_user(self.user_id, self.user_name)
+            sql = RedshiftUser.get_reset_password_sql(
+                self.user_name, new_password)
+            return rs.execute_cmd(sql)
+        except Exception as e:
+            record_error(rs, e)
             return False
 
     # ===== User Privileges =====
@@ -379,10 +447,11 @@ class RedshiftUser:
         """
         try:
             # Validate and sanitize identifiers
+            assert_not_system_user(self.user_id, self.user_name)
             schema = validate_identifier(schema_name)
             obj_name = validate_identifier(object_name)
-            obj_type = validate_identifier(object_type)
-            priv_type = validate_identifier(privilege_type)
+            obj_type = validate_object_type(object_type)
+            priv_type = validate_privilege_type(privilege_type)
             user = validate_identifier(self.user_name)
 
             # Grant privilege SQL
@@ -409,7 +478,7 @@ class RedshiftUser:
 
             return success
         except (ValueError, Exception) as e:
-            print(f"Error granting privilege to {self.user_name}: {e}")
+            record_error(rs, e)
             return False
     
     def revoke_privilege(self, schema_name: str, object_name: str, object_type: str,
@@ -429,10 +498,11 @@ class RedshiftUser:
         """
         try:
             # Validate and sanitize identifiers
+            assert_not_system_user(self.user_id, self.user_name)
             schema = validate_identifier(schema_name)
             obj_name = validate_identifier(object_name)
-            obj_type = validate_identifier(object_type)
-            priv_type = validate_identifier(privilege_type)
+            obj_type = validate_object_type(object_type)
+            priv_type = validate_privilege_type(privilege_type)
             user = validate_identifier(self.user_name)
 
             # Revoke privilege SQL
@@ -458,5 +528,5 @@ class RedshiftUser:
 
             return success
         except (ValueError, Exception) as e:
-            print(f"Error revoking privilege from {self.user_name}: {e}")
+            record_error(rs, e)
             return False

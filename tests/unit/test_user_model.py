@@ -127,12 +127,6 @@ class TestRedshiftUserModel:
 class TestRedshiftUserOperations:
     """Integration tests for user operations against the emulator."""
 
-    def test_get_all_returns_list(self, rs_database):
-        """Test that get_all returns a list of users."""
-        # This requires rs_database to be properly initialized
-        # For now, we test that the method is callable
-        assert hasattr(RedshiftUser, 'get_all')
-        assert callable(RedshiftUser.get_all)
 
     def test_get_all_users_from_seeded_db(self, seeded_db):
         """Test retrieving all users from the seeded database."""

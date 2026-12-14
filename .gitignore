@@ -177,3 +177,9 @@ cython_debug/
 .python-version
 .vscode/
 .DS_Store
+
+# RSMate local artifacts
+*.log
+pgdata/
+.benchmarks/
+htmlcov/

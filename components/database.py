@@ -1,7 +1,6 @@
 from fasthtml.common import *
 from monsterui.all import *
-from components.common import MainLayout
-from redshift.database import Redshift
+from redshift.database import Redshift, SSLMODES
 
 __all__ = ['mk_db_frm']
 
@@ -16,6 +15,12 @@ def mk_db_frm(rs: Redshift = None):
                     LabelInput(
                         'Password', id='pwd', type='password', placeholder='Password'
                     ),
+                    LabelSelect(
+                        *[Option(mode, value=mode) for mode in SSLMODES],
+                        label='SSL Mode', id='sslmode'),
+                    P('verify-ca (default) or verify-full for real clusters; '
+                      'disable only for a local emulator.',
+                      cls=TextPresets.muted_sm),
                     header=(
                         H3('Connect Redshift'),
                         Subtitle('Enter the Redshift connection details'),

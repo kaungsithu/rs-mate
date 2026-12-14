@@ -14,25 +14,25 @@ class TestModuleImports:
         """Test importing redshift.user module."""
         from redshift import user
         assert user is not None
-        assert hasattr(user, 'RSUser')
+        assert hasattr(user, 'RedshiftUser')
 
     def test_import_redshift_role(self):
         """Test importing redshift.role module."""
         from redshift import role
         assert role is not None
-        assert hasattr(role, 'RSRole')
+        assert hasattr(role, 'RedshiftRole')
 
     def test_import_redshift_group(self):
         """Test importing redshift.group module."""
         from redshift import group
         assert group is not None
-        assert hasattr(group, 'RSGroup')
+        assert hasattr(group, 'RedshiftGroup')
 
     def test_import_redshift_database(self):
         """Test importing redshift.database module."""
         from redshift import database
         assert database is not None
-        assert hasattr(database, 'RSDatabase')
+        assert hasattr(database, 'Redshift')
 
     def test_import_redshift_sql_queries(self):
         """Test importing redshift.sql_queries module."""
@@ -101,18 +101,18 @@ class TestDataclassDefinitions:
     """Test that dataclass definitions are properly set up."""
 
     def test_rsuser_dataclass_exists(self):
-        """Test that RSUser dataclass is properly defined."""
-        from redshift.user import RSUser
+        """Test that RedshiftUser dataclass is properly defined."""
+        from redshift.user import RedshiftUser as RSUser
         assert hasattr(RSUser, '__dataclass_fields__')
 
     def test_rsrole_dataclass_exists(self):
-        """Test that RSRole dataclass is properly defined."""
-        from redshift.role import RSRole
+        """Test that RedshiftRole dataclass is properly defined."""
+        from redshift.role import RedshiftRole as RSRole
         assert hasattr(RSRole, '__dataclass_fields__')
 
     def test_rsgroup_dataclass_exists(self):
-        """Test that RSGroup dataclass is properly defined."""
-        from redshift.group import RSGroup
+        """Test that RedshiftGroup dataclass is properly defined."""
+        from redshift.group import RedshiftGroup as RSGroup
         assert hasattr(RSGroup, '__dataclass_fields__')
 
 

@@ -260,3 +260,7 @@ JOIN _pg_users u ON u.usesysid IN (101, 102, 103, 104, 105, 106, 107, 108, 109, 
 CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS priv_type(priv)
 WHERE (u.usesysid + rt.relid) % 3 = 0 OR priv_type.priv = 'SELECT'
 LIMIT 200;
+
+-- Nested role grants: analysts and engineers inherit readonly
+INSERT INTO _role_nested_grants (role_id, granted_role_id)
+VALUES (201, 206), (202, 206), (203, 201);

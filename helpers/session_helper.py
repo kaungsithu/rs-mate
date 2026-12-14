@@ -1,5 +1,8 @@
 from typing import Any, Optional, Type
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 from dataclasses import asdict, is_dataclass
 from redshift.database import Redshift
 from redshift.user import RedshiftUser
@@ -23,9 +26,14 @@ def sess_store_obj(session: dict, key: str, obj: Any):
         else:
             data = obj
 
-        session[key] = json.dumps(data)
+        # Sets (role.nested_roles, group.users, ...) are not JSON-native;
+        # serialize them as sorted lists -- the dataclass __post_init__
+        # converts them back to sets on load.
+        session[key] = json.dumps(
+            data, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o)
+        )
     except Exception as e:
-        print(f'Error serializing {key}: {e}')
+        logger.error('Error serializing %s: %s', key, e)
 
 
 def sess_get_obj(session: dict, key: str, cls: Optional[Type] = None) -> Any:
@@ -62,45 +70,20 @@ def sess_get_obj(session: dict, key: str, cls: Optional[Type] = None) -> Any:
         else:
             return data
     except Exception as e:
-        print(f'Error deserializing {key}: {e}')
+        logger.error('Error deserializing %s: %s', key, e)
         return None
 
 
 def set_rs(session: dict, rs: Redshift):
-    """Store Redshift connection in session (stores connection params, not the connection object)."""
-    try:
-        # Store only the connection parameters, not the connection object
-        conn_data = {
-            'host': rs.host,
-            'port': rs.port,
-            'database': rs.database,
-            'user': rs.user,
-            'name': rs.name  # Database name
-        }
-        session['redshift'] = json.dumps(conn_data)
-    except Exception as e:
-        print(f'Error storing Redshift connection: {e}')
+    """Store Redshift connection params in session, Fernet-encrypted
+    (includes the password, so it must never be stored in plain text)."""
+    rs.store_db_info(session)
 
 
 def get_rs(session: dict) -> Optional[Redshift]:
-    """Retrieve Redshift connection info from session."""
-    try:
-        json_str = session.get('redshift')
-        if not json_str:
-            return None
-
-        data = json.loads(json_str)
-        # Note: This returns the connection parameters, not an active connection
-        # The actual connection should be established separately
-        return Redshift(
-            host=data.get('host'),
-            port=data.get('port', 5439),
-            database=data.get('database'),
-            user=data.get('user')
-        )
-    except Exception as e:
-        print(f'Error retrieving Redshift connection: {e}')
-        return None
+    """Retrieve Redshift connection params from session (decrypted).
+    Returns a Redshift params object; connections come from the pool."""
+    return Redshift.load_db_info(session)
 
 
 def set_user(session: dict, user: RedshiftUser):

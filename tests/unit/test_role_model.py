@@ -99,15 +99,7 @@ class TestRedshiftRoleModel:
 class TestRedshiftRoleOperations:
     """Integration tests for role operations against the emulator."""
 
-    def test_get_all_returns_list(self):
-        """Test that get_all is a classmethod that returns a list."""
-        assert hasattr(RedshiftRole, 'get_all')
-        assert callable(RedshiftRole.get_all)
 
-    def test_get_role_returns_role_or_none(self):
-        """Test that get_role is a classmethod."""
-        assert hasattr(RedshiftRole, 'get_role')
-        assert callable(RedshiftRole.get_role)
 
     def test_all_roles_from_seeded_db(self, seeded_db):
         """Test retrieving all roles from the seeded database."""
@@ -166,25 +158,9 @@ class TestRedshiftRoleOperations:
             assert isinstance(grant[0], int)  # role_id
             assert isinstance(grant[1], int)  # member_id
 
-    def test_get_all_role_users_structure(self):
-        """Test that get_all_role_users method exists."""
-        assert hasattr(RedshiftRole, 'get_all_role_users')
-        assert callable(RedshiftRole.get_all_role_users)
 
-    def test_get_role_users_structure(self):
-        """Test that get_role_users method exists."""
-        assert hasattr(RedshiftRole, 'get_role_users')
-        assert callable(RedshiftRole.get_role_users)
 
-    def test_get_role_nested_roles_structure(self):
-        """Test that get_role_nested_roles method exists."""
-        assert hasattr(RedshiftRole, 'get_role_nested_roles')
-        assert callable(RedshiftRole.get_role_nested_roles)
 
-    def test_get_role_privileges_structure(self):
-        """Test that get_role_privileges method exists."""
-        assert hasattr(RedshiftRole, 'get_role_privileges')
-        assert callable(RedshiftRole.get_role_privileges)
 
     def test_role_option_fields(self):
         """Test optional fields in RedshiftRole."""

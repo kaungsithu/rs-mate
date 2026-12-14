@@ -1,20 +1,33 @@
+import os
+
 from fasthtml.common import *
 from fasthtml.common import CheckboxX as fhCheckboxX
-from requests import session
 from redshift.database import Redshift
 from redshift.user import RedshiftUser
 from redshift.role import RedshiftRole
 from redshift.group import RedshiftGroup
-from redshift import sql_queries as sql
+from redshift.privilege import (
+    apply_bulk_privilege, apply_default_privileges,
+    get_default_privileges, diff_privileges,
+)
+from redshift import catalog
 from helpers.session_helper import *
+from middleware import CSRF_JS, init_session, security_before
 from monsterui.all import *
-import json
 from components import *
 
-# listjs
-listjs = Script(src='https://cdnjs.cloudflare.com/ajax/libs/list.js/2.3.1/list.min.js')
-hdrs = (Theme.violet.headers(mode='light'), listjs)
-app, rt = fast_app(hdrs=hdrs, debug=True, live=True)
+# M6 admin shell: custom CSS/JS over MonsterUI (sidebar, cards,
+# badges, skeletons, dark/light, '/' search shortcut). No list.js:
+# search/pagination are server-side now.
+from components.common import APP_CSS, APP_JS
+hdrs = (Theme.violet.headers(mode='light'), Style(APP_CSS),
+        Script(APP_JS), Script(CSRF_JS))
+# Debug/live-reload are off by default; opt in for local development with
+# RSMATE_DEBUG=1 (never enable on a shared/production deployment).
+_debug = os.getenv('RSMATE_DEBUG', '').strip().lower() in ('1', 'true', 'yes')
+# Session expiry + CSRF enforced before every route (middleware.py)
+app, rt = fast_app(hdrs=hdrs, debug=_debug, live=_debug,
+                   before=Beforeware(security_before))
 setup_toasts(app)
 
 # Helper function to store role in session
@@ -23,18 +36,53 @@ def set_role(session, role: RedshiftRole):
 
 # Helper function to get role from session
 def get_role(session) -> RedshiftRole:
-    return sess_get_obj(session, 'rsrole')
+    return sess_get_obj(session, 'rsrole', RedshiftRole)
+
+
+# ===== Shared route helpers (core-loop hardening) =====
+
+def _selected(frm_data: dict, key: str):
+    """Value of a select widget from form data.
+
+    MonsterUI selects sometimes submit [first_option, chosen] and
+    sometimes a plain string; the old code indexed [1] unconditionally,
+    which silently took the second *character* of a plain string.
+    """
+    value = (frm_data or {}).get(key)
+    if isinstance(value, list):
+        chosen = [v for v in value if v]
+        return chosen[-1] if chosen else None
+    return value or None
+
+
+def _error_detail(rs) -> str:
+    """Actual failure reason recorded by the model layer, if any."""
+    detail = getattr(rs, 'last_error', None)
+    return f': {detail}' if detail else ''
+
+
+def _toast_error(session, prefix: str, rs=None):
+    add_toast(session, f'{prefix}{_error_detail(rs)}', 'error', True)
+
+
+def _confirmed(frm_data: dict) -> bool:
+    """Server-side confirmation for destructive/powerful actions.
+    The UI also shows an htmx confirmation dialog; this field is what
+    the server checks, so a bare POST cannot skip confirmation."""
+    return (frm_data or {}).get('confirm_action') == 'yes'
 
 # Home, DB info form
 @rt('/')
 def get(session):
     session.clear()
-    return MainLayout(mk_db_frm(), nav_btns=False)
+    init_session(session)
+    return MainLayout(mk_db_frm(), nav_btns=False, session=session)
 
 # Connect to Redshift, show Nav, User Table
 @rt('/')
 def post(session, rs: Redshift):
     session.clear()
+    init_session(session)
     if not (rs.host and rs.port and rs.name and rs.user and rs.pwd):
         add_toast(session, 'All connection fields are required!', 'error', True)
         return RedirectResponse('/', status_code=303)
@@ -66,18 +114,25 @@ def get(session, user_id: int):
 
 
 
+def _is_hx(request):
+    return bool(request and request.headers.get('hx-request'))
+
+
 @rt('/users')
-def get(session):
-    users = RedshiftUser.get_all(get_rs(session))
-    return MainLayout(mk_user_table(users))
+def get(session, request=None, q: str = '', page: int = 1,
+        per_page: int = 50):
+    pg = catalog.users_page(get_rs(session), q, page, per_page)
+    table = mk_user_table(pg.items, page=pg)
+    if _is_hx(request):
+        return table
+    return MainLayout(table, active_btn='users', session=session)
 
 
 # ===== User Groups =====
 @rt('/user/add-group')
 def post(session, frm_data: dict):
     user = get_user(session)
-    # TODO: group_select returning a list with two values. 1st always 1st option, 2nd is selected val.
-    group_name = frm_data['ugroup-select'][1] if frm_data['ugroup-select'] else None
+    group_name = _selected(frm_data, 'ugroup-select')
     if group_name: user.groups = set(user.groups) | set([group_name])
     set_user(session, user)
     ls_id = frm_data['group_list_id']
@@ -97,19 +152,24 @@ def post(session, frm_data: dict):
 
 @rt('/user/save-groups')
 def post(session, user: RedshiftUser):
+    # Session user carries unsaved edits for every section; save only
+    # groups, then merge the refreshed groups back without touching
+    # roles/props edits (the old groups/roles overwrite TODO).
     user = get_user(session)
-    if user.save_groups(get_rs(session)):
+    rs = get_rs(session)
+    if user.save_groups(rs):
+        user.groups = RedshiftUser.get_user_groups(user.user_id, rs)
+        set_user(session, user)
         add_toast(session, 'User groups saved successfully!', 'success', True)
     else:
-        add_toast(session, 'Error saving user groups!', 'error', True)
+        _toast_error(session, 'Error saving user groups', rs)
     return None
 
 # ===== User Roles =====
 @rt('/user/add-role')
 def post(session, frm_data: dict):
     user = get_user(session)
-    # TODO: role_select returning a list with two values. 1st always 1st option, 2nd is selected val.
-    role_name = frm_data['urole-select'][1] if frm_data['urole-select'] else None
+    role_name = _selected(frm_data, 'urole-select')
     if role_name: user.roles = set(user.roles) | set([role_name])
     set_user(session, user)
     ls_id = frm_data['role_list_id']
@@ -128,11 +188,13 @@ def post(session, frm_data: dict):
 @rt('/user/save-roles')
 def post(session, user: RedshiftUser):
     user = get_user(session)
-    if user.save_roles(get_rs(session)):
+    rs = get_rs(session)
+    if user.save_roles(rs):
+        user.roles = RedshiftUser.get_user_roles(user.user_id, rs)
         set_user(session, user)
         add_toast(session, 'User roles saved successfully!', 'success', True)
     else:
-        add_toast(session, 'Error saving user roles!', 'error', True)
+        _toast_error(session, 'Error saving user roles', rs)
     return None
 
 # Show user details
@@ -141,44 +203,18 @@ def get(session, user_id: int):
     try:
         rs = get_rs(session)
         user = RedshiftUser.get_user(user_id, rs)
-        all_groups = RedshiftUser.get_all_groups(rs)
-        all_roles = RedshiftUser.get_all_roles(rs)
-        
-        # Get all schemas
-        schemas = rs.get_all_schemas()
-        session['schemas'] = schemas
-        
-        # Fetch all relations for all schemas
-        schema_relations = {}
-        for schema in schemas:
-            schema_relations[schema] = {
-                'tables': [],
-                'views': [],
-                'functions': [],
-                'procedures': []
-            }
-            
-            # Get tables for the schema
-            schema_relations[schema]['tables'] = rs.get_schema_tables(schema)
-            
-            # Get views for the schema
-            schema_relations[schema]['views'] = rs.get_schema_views(schema)
-            
-            # Get functions for the schema
-            schema_relations[schema]['functions'] = rs.get_schema_functions(schema)
-
-            # Get procedures for the schema
-            schema_relations[schema]['procedures'] = rs.get_schema_procedures(schema)
-        
+        # Cached name/schema lists; schema relations load lazily
+        # per tab (was: 4 queries x every schema into the session).
+        all_groups = catalog.group_names(rs)
+        all_roles = catalog.role_names(rs)
+        schemas = catalog.schema_names(rs)
         if user:
             set_user(session, user)
-            # Store schema relations in session
-            session['schema_relations'] = schema_relations
-            return MainLayout(mk_user_form(user, all_groups, all_roles, schemas, schema_relations), active_btn='users')
+            return MainLayout(mk_user_form(user, all_groups, all_roles, schemas, None, default_privileges=get_default_privileges(rs, user.user_name)), active_btn='users', session=session)
         else:
             add_toast(session, f'User with ID: {user_id} not found', 'error', True)
             return RedirectResponse('/users')
-    except Exception as e:
+    except Exception:
         add_toast(session, f'Error retrieving user with ID: {user_id}', 'error', True)
         return RedirectResponse('/users')
 
@@ -194,7 +230,7 @@ def post(session, user: RedshiftUser):
             # Redirect to the user detail page for further configuration
             return RedirectResponse(url=f'/user/{nu.user_id}', status_code=303)
         else:
-            add_toast(session, f'Error creating or unable to verify creating user {user.user_name}!', 'error', True)
+            _toast_error(session, f'Error creating or unable to verify creating user {user.user_name}', rs)
             return RedirectResponse(url='/users', status_code=303)
     except Exception as e:
         add_toast(session, f'Error creating user: {str(e)}', 'error', True)
@@ -202,18 +238,50 @@ def post(session, user: RedshiftUser):
 
 @rt('/user/save-props')
 def post(session, user: RedshiftUser):
-    if user.update(get_rs(session)):
+    rs = get_rs(session)
+    if user.update(rs):
+        # Merge saved props into the session user so groups/roles
+        # edits in progress are preserved, not overwritten.
+        sess_user = get_user(session)
+        if sess_user and sess_user.user_id == user.user_id:
+            for f in ('super_user', 'can_create_db', 'connection_limit',
+                      'session_timeout', 'syslog_access',
+                      'password_expiry'):
+                setattr(sess_user, f, getattr(user, f))
+            set_user(session, sess_user)
         add_toast(session, f'User: {user.user_name} saved successfully!', 'success', True)
     else:
-        add_toast(session, f'Error saving user: {user.user_name}!', 'error', True)
+        _toast_error(session, f'Error saving user: {user.user_name}', rs)
     return mk_user_props(user)
+
+# Reset password (confirmation dialog + typed confirmation + match)
+@rt('/user/reset-password')
+def post(session, frm_data: dict):
+    user = get_user(session)
+    rs = get_rs(session)
+    if not user:
+        add_toast(session, 'No user selected!', 'error', True)
+        return None
+    if not _confirmed(frm_data):
+        add_toast(session, 'Password reset not confirmed!', 'error', True)
+        return None
+    new_password = frm_data.get('new_password') or ''
+    if new_password != (frm_data.get('confirm_password') or ''):
+        add_toast(session, 'Passwords do not match!', 'error', True)
+        return None
+    if user.reset_password(new_password, rs):
+        add_toast(session, f'Password reset for {user.user_name}!',
+                  'success', True)
+    else:
+        _toast_error(session, f'Error resetting password for '
+                              f'{user.user_name}', rs)
+    return None
 
 # ===== User Privileges =====
 @rt('/user/load-table/{schema_name}')
 def post(session, schema_name: str, frm_data: dict):
     # Get table name from form data
-    table_name = frm_data.get('new-table-' + schema_name)
-    table_name = table_name[1] if isinstance(table_name, list) else table_name
+    table_name = _selected(frm_data, 'new-table-' + schema_name)
     if not table_name:
         return None
     
@@ -239,8 +307,7 @@ def post(session, schema_name: str, frm_data: dict):
 @rt('/user/load-view/{schema_name}')
 def post(session, schema_name: str, frm_data: dict):
     # Get view name from form data
-    view_name = frm_data.get('new-view-' + schema_name)
-    view_name = view_name[1] if isinstance(view_name, list) else view_name
+    view_name = _selected(frm_data, 'new-view-' + schema_name)
     if not view_name:
         return None
     
@@ -263,8 +330,7 @@ def post(session, schema_name: str, frm_data: dict):
 @rt('/user/load-function/{schema_name}')
 def post(session, schema_name: str, frm_data: dict):
     # Get function, procedure name from form data
-    func = frm_data.get('new-func-' + schema_name)
-    func = func[1] if isinstance(func, list) else func
+    func = _selected(frm_data, 'new-func-' + schema_name)
     if not func:
         return None
     
@@ -300,20 +366,22 @@ def post(session, schema_name: str, frm_data: dict):
 def get(session, user_id: int, schema_name: str):
     try:
         rs = get_rs(session)
-        user = RedshiftUser.get_user(user_id, rs)
-        schema_relations = session.get('schema_relations', {})
-        
-        if user and schema_name in schema_relations:
-            schemas = session.get('schemas', rs.get_all_schemas())
-            return get_user_schema_content(user, schema_name, schema_relations)
-        else:
-            return Div(P("Error: Schema not found or user not available"), cls='text-red-500')
+        user = get_user(session)
+        if not user or user.user_id != user_id:
+            user = RedshiftUser.get_user(user_id, rs)
+        if not user:
+            return Div(P('User not available'), cls='text-red-500')
+        relations = {schema_name: catalog.schema_relations(rs, schema_name)}
+        return get_user_schema_content(user, schema_name, relations)
     except Exception as e:
         return Div(P(f"Error loading schema content: {str(e)}"), cls='text-red-500')
 
 # Delete user
 @rt('/user/{user_id}')
-def delete(session, user_id: int):
+def delete(session, user_id: int, confirm: str = ''):
+    if confirm != 'delete':
+        add_toast(session, 'User deletion not confirmed!', 'error', True)
+        return None
     try:
         rs = get_rs(session)
         user = RedshiftUser.get_user(user_id, rs)
@@ -327,7 +395,7 @@ def delete(session, user_id: int):
             add_toast(session, f'User {user.user_name} deleted successfully', 'success', True)
             return None
         else:
-            add_toast(session, f'Error deleting user {user.user_name}', 'error', True)
+            _toast_error(session, f'Error deleting user {user.user_name}', rs)
             return None
     except Exception as e:
         add_toast(session, f'Error deleting user with ID {user_id}: {str(e)}', 'error', True)
@@ -342,22 +410,20 @@ def post(session, frm_data: dict):
     current_user = RedshiftUser.get_user(user.user_id, rs)
     current_privileges = current_user.privileges if current_user else []
     
-    # Get schema relations from session or fetch if not available
-    schema_relations = session.get('schema_relations', {})
-    if not schema_relations:
-        # Fetch all schemas
-        schemas = rs.get_all_schemas()
-        
-        # Fetch all relations for all schemas
-        for schema in schemas:
-            schema_relations[schema] = {
-                'tables': rs.get_schema_tables(schema),
-                'views': rs.get_schema_views(schema),
-                'functions': rs.get_schema_functions(schema),
-                'procedures': rs.get_schema_procedures(schema)
-            }
-        # Store in session for future use
-        session['schema_relations'] = schema_relations
+    # Object types from cached one-schema relations (no per-object
+    # queries); revocation scoped to schemas rendered in the form.
+    loaded = frm_data.get('loaded_schema')
+    loaded_schemas = ({loaded} if isinstance(loaded, str)
+                      else set(loaded or [])) or None
+    _lookups = {}
+    def _object_type(schema_name, object_name, privilege_type):
+        if schema_name not in _lookups:
+            _lookups[schema_name] = catalog.object_type_lookup(
+                rs, schema_name)
+        found = _lookups[schema_name].get(object_name)
+        if found:
+            return found
+        return 'FUNCTION' if privilege_type == 'EXECUTE' else 'TABLE'
     
     # Process form data to extract selected privileges
     selected_privileges = []
@@ -371,7 +437,7 @@ def post(session, frm_data: dict):
                 privilege_type = parts[3]
                 
                 # Determine object type based on database metadata
-                object_type = rs.determine_object_type(schema_name, object_name, privilege_type, schema_relations)
+                object_type = _object_type(schema_name, object_name, privilege_type)
                 
                 selected_privileges.append({
                     'schema_name': schema_name,
@@ -380,43 +446,14 @@ def post(session, frm_data: dict):
                     'privilege_type': privilege_type
                 })
     
-    # Compare current privileges with selected privileges
-    privileges_to_grant = []
-    privileges_to_revoke = []
-    
-    # Find privileges to grant (selected but not in current)
-    for selected in selected_privileges:
-        found = False
-        for current in current_privileges:
-            if (selected['schema_name'] == current['schema_name'] and
-                selected['object_name'] == current['object_name'] and
-                selected['privilege_type'] == current['privilege_type']):
-                # Note: We're not comparing object_type here because the database might 
-                # report a slightly different type name than what we determine
-                found = True
-                break
-        if not found:
-            privileges_to_grant.append(selected)
-    
-    # Find privileges to revoke (in current but not selected)
-    for current in current_privileges:
-        found = False
-        for selected in selected_privileges:
-            if (current['schema_name'] == selected['schema_name'] and
-                current['object_name'] == selected['object_name'] and
-                current['privilege_type'] == selected['privilege_type']):
-                # Note: We're not comparing object_type here because the database might 
-                # report a slightly different type name than what we determine
-                found = True
-                break
-        if not found:
-            # Use the object_type from the database for revoking
-            privileges_to_revoke.append(current)
+    privileges_to_grant, privileges_to_revoke = diff_privileges(
+        current_privileges, selected_privileges, loaded_schemas)
     
     # Apply changes
     success = True
     revoked_count = 0
     granted_count = 0
+    errors = []
     
     # Revoke privileges
     for privilege in privileges_to_revoke:
@@ -430,6 +467,8 @@ def post(session, frm_data: dict):
             revoked_count += 1
         else:
             success = False
+            if getattr(rs, 'last_error', None):
+                errors.append(rs.last_error)
     
     # Grant privileges
     for privilege in privileges_to_grant:
@@ -443,6 +482,8 @@ def post(session, frm_data: dict):
             granted_count += 1
         else:
             success = False
+            if getattr(rs, 'last_error', None):
+                errors.append(rs.last_error)
     
     # Refresh user privileges
     updated_user = RedshiftUser.get_user(user.user_id, rs)
@@ -460,18 +501,23 @@ def post(session, frm_data: dict):
         else:
             add_toast(session, 'No privilege changes were needed.', 'info', True)
     else:
+        detail = f" First error: {errors[0]}" if errors else ''
         if granted_count > 0 or revoked_count > 0:
-            add_toast(session, f'Some privileges updated successfully, but errors occurred. Granted: {granted_count}, Revoked: {revoked_count}', 'warning', True)
+            add_toast(session, f'Some privileges updated, but errors occurred. Granted: {granted_count}, Revoked: {revoked_count}.{detail}', 'warning', True)
         else:
-            add_toast(session, 'Error updating privileges!', 'error', True)
+            add_toast(session, f'Error updating privileges!{detail}', 'error', True)
     
     return None
 
 # ===== Roles =====
 @rt('/roles')
-def get(session):
-    roles = RedshiftRole.get_all(get_rs(session))
-    return MainLayout(mk_role_table(roles), active_btn='roles')
+def get(session, request=None, q: str = '', page: int = 1,
+        per_page: int = 50):
+    pg = catalog.roles_page(get_rs(session), q, page, per_page)
+    table = mk_role_table(pg.items, page=pg)
+    if _is_hx(request):
+        return table
+    return MainLayout(table, active_btn='roles', session=session)
 
 # Get role users for each role
 @rt('/role-users/{role_name}')
@@ -491,39 +537,11 @@ def get(session, role_name: str):
     try:
         rs = get_rs(session)
         role = RedshiftRole.get_role(role_name, rs)
-        all_roles = RedshiftRole.get_all(rs)
-        
-        # Get all schemas
-        schemas = rs.get_all_schemas()
-        session['schemas'] = schemas
-        
-        # Fetch all relations for all schemas
-        schema_relations = {}
-        for schema in schemas:
-            schema_relations[schema] = {
-                'tables': [],
-                'views': [],
-                'functions': [],
-                'procedures': []
-            }
-            
-            # Get tables for the schema
-            schema_relations[schema]['tables'] = rs.get_schema_tables(schema)
-            
-            # Get views for the schema
-            schema_relations[schema]['views'] = rs.get_schema_views(schema)
-            
-            # Get functions for the schema
-            schema_relations[schema]['functions'] = rs.get_schema_functions(schema)
-
-            # Get procedures for the schema
-            schema_relations[schema]['procedures'] = rs.get_schema_procedures(schema)
-        
+        all_roles = catalog.role_names(rs)
+        schemas = catalog.schema_names(rs)
         if role:
             set_role(session, role)
-            # Store schema relations in session
-            session['schema_relations'] = schema_relations
-            return MainLayout(mk_role_form(role, all_roles, schemas, schema_relations), active_btn='roles')
+            return MainLayout(mk_role_form(role, all_roles, schemas, None, default_privileges=get_default_privileges(rs, role.role_name)), active_btn='roles', session=session)
         else:
             add_toast(session, f'Role with name: {role_name} not found', 'error', True)
             return RedirectResponse('/roles')
@@ -533,7 +551,10 @@ def get(session, role_name: str):
 
 # Delete role
 @rt('/role/{role_name}')
-def delete(session, role_name: str):
+def delete(session, role_name: str, confirm: str = ''):
+    if confirm != 'delete':
+        add_toast(session, 'Role deletion not confirmed!', 'error', True)
+        return None
     try:
         rs = get_rs(session)
         role = RedshiftRole.get_role(role_name, rs)
@@ -552,7 +573,7 @@ def delete(session, role_name: str):
             add_toast(session, f'Role {role_name} deleted successfully', 'success', True)
             return None
         else:
-            add_toast(session, f'Error deleting role {role_name}', 'error', True)
+            _toast_error(session, f'Error deleting role {role_name}', rs)
             return None
     except Exception as e:
         add_toast(session, f'Error deleting role {role_name}: {str(e)}', 'error', True)
@@ -577,7 +598,7 @@ def post(session, frm_data: dict):
             # Redirect to the role detail page for further configuration
             return RedirectResponse(url=f'/role/{role.role_name}', status_code=303)
         else:
-            add_toast(session, f'Error creating role {role_name}!', 'error', True)
+            _toast_error(session, f'Error creating role {role_name}', rs)
             return RedirectResponse(url='/roles', status_code=303)
     except Exception as e:
         add_toast(session, f'Error creating role: {str(e)}', 'error', True)
@@ -587,8 +608,7 @@ def post(session, frm_data: dict):
 @rt('/role/add-nested-role')
 def post(session, frm_data: dict):
     role = get_role(session)
-    # TODO: nested-role-select returning a list with two values. 1st always 1st option, 2nd is selected val.
-    nested_role_name = frm_data['nested-role-select'][1] if frm_data['nested-role-select'] else None
+    nested_role_name = _selected(frm_data, 'nested-role-select')
     if nested_role_name: role.nested_roles = set(role.nested_roles) | set([nested_role_name])
     set_role(session, role)
     ls_id = frm_data['nested_role_list_id']
@@ -607,10 +627,14 @@ def post(session, frm_data: dict):
 @rt('/role/save-nested-roles')
 def post(session, role: RedshiftRole):
     role = get_role(session)
-    if role.update_nested_roles(role.nested_roles, get_rs(session)):
+    rs = get_rs(session)
+    if role.update_nested_roles(role.nested_roles, rs):
+        role.nested_roles = set(
+            RedshiftRole.get_role_nested_roles(role.role_name, rs))
+        set_role(session, role)
         add_toast(session, 'Nested roles saved successfully!', 'success', True)
     else:
-        add_toast(session, 'Error saving nested roles!', 'error', True)
+        _toast_error(session, 'Error saving nested roles', rs)
     return None
 
 # ===== Role Privileges =====
@@ -656,8 +680,7 @@ def get(session, schema_name: str, frm_data: dict):
 @rt('/role/load-table/{schema_name}')
 def post(session, schema_name: str, frm_data: dict):
     # Get table name from form data
-    table_name = frm_data.get('new-table-' + schema_name)
-    table_name = table_name[1] if isinstance(table_name, list) else table_name
+    table_name = _selected(frm_data, 'new-table-' + schema_name)
     if not table_name:
         return None
     
@@ -683,8 +706,7 @@ def post(session, schema_name: str, frm_data: dict):
 @rt('/role/load-view/{schema_name}')
 def post(session, schema_name: str, frm_data: dict):
     # Get view name from form data
-    view_name = frm_data.get('new-view-' + schema_name)
-    view_name = view_name[1] if isinstance(view_name, list) else view_name
+    view_name = _selected(frm_data, 'new-view-' + schema_name)
     if not view_name:
         return None
     
@@ -710,8 +732,7 @@ def post(session, schema_name: str, frm_data: dict):
 @rt('/role/load-function/{schema_name}')
 def get(session, schema_name: str, frm_data: dict):
     # Get function, procedure name from form data
-    func = frm_data.get('new-func-' + schema_name)
-    func = func[1] if isinstance(func, list) else func
+    func = _selected(frm_data, 'new-func-' + schema_name)
     if not func:
         return None
     
@@ -752,22 +773,20 @@ def post(session, frm_data: dict):
     current_role = RedshiftRole.get_role(role.role_name, rs)
     current_privileges = current_role.privileges if current_role else []
     
-    # Get schema relations from session or fetch if not available
-    schema_relations = session.get('schema_relations', {})
-    if not schema_relations:
-        # Fetch all schemas
-        schemas = rs.get_all_schemas()
-        
-        # Fetch all relations for all schemas
-        for schema in schemas:
-            schema_relations[schema] = {
-                'tables': rs.get_schema_tables(schema),
-                'views': rs.get_schema_views(schema),
-                'functions': rs.get_schema_functions(schema),
-                'procedures': rs.get_schema_procedures(schema)
-            }
-        # Store in session for future use
-        session['schema_relations'] = schema_relations
+    # Object types from cached one-schema relations (no per-object
+    # queries); revocation scoped to schemas rendered in the form.
+    loaded = frm_data.get('loaded_schema')
+    loaded_schemas = ({loaded} if isinstance(loaded, str)
+                      else set(loaded or [])) or None
+    _lookups = {}
+    def _object_type(schema_name, object_name, privilege_type):
+        if schema_name not in _lookups:
+            _lookups[schema_name] = catalog.object_type_lookup(
+                rs, schema_name)
+        found = _lookups[schema_name].get(object_name)
+        if found:
+            return found
+        return 'FUNCTION' if privilege_type == 'EXECUTE' else 'TABLE'
     
     # Process form data to extract selected privileges
     selected_privileges = []
@@ -781,7 +800,7 @@ def post(session, frm_data: dict):
                 privilege_type = parts[3]
                 
                 # Determine object type based on database metadata
-                object_type = rs.determine_object_type(schema_name, object_name, privilege_type, schema_relations)
+                object_type = _object_type(schema_name, object_name, privilege_type)
                 
                 selected_privileges.append({
                     'schema_name': schema_name,
@@ -790,43 +809,14 @@ def post(session, frm_data: dict):
                     'privilege_type': privilege_type
                 })
     
-    # Compare current privileges with selected privileges
-    privileges_to_grant = []
-    privileges_to_revoke = []
-    
-    # Find privileges to grant (selected but not in current)
-    for selected in selected_privileges:
-        found = False
-        for current in current_privileges:
-            if (selected['schema_name'] == current['schema_name'] and
-                selected['object_name'] == current['object_name'] and
-                selected['privilege_type'] == current['privilege_type']):
-                # Note: We're not comparing object_type here because the database might 
-                # report a slightly different type name than what we determine
-                found = True
-                break
-        if not found:
-            privileges_to_grant.append(selected)
-    
-    # Find privileges to revoke (in current but not selected)
-    for current in current_privileges:
-        found = False
-        for selected in selected_privileges:
-            if (current['schema_name'] == selected['schema_name'] and
-                current['object_name'] == selected['object_name'] and
-                current['privilege_type'] == selected['privilege_type']):
-                # Note: We're not comparing object_type here because the database might 
-                # report a slightly different type name than what we determine
-                found = True
-                break
-        if not found:
-            # Use the object_type from the database for revoking
-            privileges_to_revoke.append(current)
+    privileges_to_grant, privileges_to_revoke = diff_privileges(
+        current_privileges, selected_privileges, loaded_schemas)
     
     # Apply changes
     success = True
     revoked_count = 0
     granted_count = 0
+    errors = []
     
     # Revoke privileges
     for privilege in privileges_to_revoke:
@@ -840,6 +830,8 @@ def post(session, frm_data: dict):
             revoked_count += 1
         else:
             success = False
+            if getattr(rs, 'last_error', None):
+                errors.append(rs.last_error)
     
     # Grant privileges
     for privilege in privileges_to_grant:
@@ -853,6 +845,8 @@ def post(session, frm_data: dict):
             granted_count += 1
         else:
             success = False
+            if getattr(rs, 'last_error', None):
+                errors.append(rs.last_error)
     
     # Refresh role privileges
     updated_role = RedshiftRole.get_role(role.role_name, rs)
@@ -870,39 +864,72 @@ def post(session, frm_data: dict):
         else:
             add_toast(session, 'No privilege changes were needed.', 'info', True)
     else:
+        detail = f" First error: {errors[0]}" if errors else ''
         if granted_count > 0 or revoked_count > 0:
-            add_toast(session, f'Some privileges updated successfully, but errors occurred. Granted: {granted_count}, Revoked: {revoked_count}', 'warning', True)
+            add_toast(session, f'Some privileges updated, but errors occurred. Granted: {granted_count}, Revoked: {revoked_count}.{detail}', 'warning', True)
         else:
-            add_toast(session, 'Error updating privileges!', 'error', True)
+            add_toast(session, f'Error updating privileges!{detail}', 'error', True)
     
     return None
 
 # ===== Role Schema Content =====
 @rt('/role/schema-nav/{schema_name}')
 def get(session, schema_name: str):
-    schemas = session.get('schemas', get_rs(session).get_all_schemas())
-    return mk_schema_nav(schemas, schema_name)
+    return mk_schema_nav('', catalog.schema_names(get_rs(session)),
+                         schema_name)
 
 @rt('/role/schema-content/{role_name}/{schema_name}')
 def get(session, role_name: str, schema_name: str):
     try:
         rs = get_rs(session)
-        role = RedshiftRole.get_role(role_name, rs)
-        schema_relations = session.get('schema_relations', {})
-        
-        if role and schema_name in schema_relations:
-            schemas = session.get('schemas', get_rs(session).get_all_schemas())
-            return get_schema_content(role, schema_name, schema_relations), mk_schema_nav(role_name, schemas, schema_name)
-        else:
-            return Div(P("Error: Schema not found or role not available"), cls='text-red-500')
+        role = get_role(session)
+        if not role or role.role_name != role_name:
+            role = RedshiftRole.get_role(role_name, rs)
+        if not role:
+            return Div(P('Role not available'), cls='text-red-500')
+        relations = {schema_name: catalog.schema_relations(rs, schema_name)}
+        schemas = catalog.schema_names(rs)
+        return (get_schema_content(role, schema_name, relations),
+                mk_schema_nav(role_name, schemas, schema_name))
     except Exception as e:
         return Div(P(f"Error loading schema content: {str(e)}"), cls='text-red-500')
 
 # ===== Groups =====
 @rt('/groups')
-def get(session):
-    groups = RedshiftGroup.get_all(get_rs(session))
-    return MainLayout(mk_group_table(groups), active_btn='groups')
+def get(session, request=None, q: str = '', page: int = 1,
+        per_page: int = 50):
+    pg = catalog.groups_page(get_rs(session), q, page, per_page)
+    table = mk_group_table(pg.items, page=pg)
+    if _is_hx(request):
+        return table
+    return MainLayout(table, active_btn='groups', session=session)
+
+
+# ===== Picker option search (server-side, capped, cached names) =====
+
+@rt('/options/{kind}')
+def get(session, kind: str, q: str = ''):
+    rs = get_rs(session)
+    names = {'users': catalog.user_names, 'roles': catalog.role_names,
+             'groups': catalog.group_names,
+             'schemas': catalog.schema_names}.get(kind)
+    if names is None:
+        return ''
+    hits, _total = catalog.search_names(names(rs), q, limit=50)
+    return ''.join(str(o) for o in SelectOptions(hits))
+
+
+@rt('/objects/{schema_name}/{kind}')
+def get(session, schema_name: str, kind: str, q: str = ''):
+    rs = get_rs(session)
+    rel = catalog.schema_relations(rs, schema_name, search=q, limit=50)
+    if kind == 'functions':
+        items = ([f'FUNCTION:{f}' for f in rel['functions']] +
+                 [f'PROCEDURE:{f}' for f in rel['procedures']])
+        labels = rel['functions'] + rel['procedures']
+        return ''.join(str(o) for o in SelectOptions(labels, items))
+    items = rel.get(kind, [])
+    return ''.join(str(o) for o in SelectOptions(items))
 
 # Get group users for each group
 @rt('/group-users/{group_name}')
@@ -916,11 +943,11 @@ def get(session, group_name: str):
     try:
         rs = get_rs(session)
         group = RedshiftGroup.get_group(group_name, rs)
-        all_users = RedshiftUser.get_all(rs)
+        all_users = catalog.user_names(rs)
         
         if group:
             set_group(session, group)
-            return MainLayout(mk_group_form(group, all_users), active_btn='groups')
+            return MainLayout(mk_group_form(group, all_users), active_btn='groups', session=session)
         else:
             add_toast(session, f'Group with name: {group_name} not found', 'error', True)
             return RedirectResponse('/groups')
@@ -930,7 +957,10 @@ def get(session, group_name: str):
 
 # Delete group
 @rt('/group/{group_name}')
-def delete(session, group_name: str):
+def delete(session, group_name: str, confirm: str = ''):
+    if confirm != 'delete':
+        add_toast(session, 'Group deletion not confirmed!', 'error', True)
+        return None
     try:
         rs = get_rs(session)
         group = RedshiftGroup.get_group(group_name, rs)
@@ -944,7 +974,7 @@ def delete(session, group_name: str):
             add_toast(session, f'Group {group_name} deleted successfully', 'success', True)
             return None
         else:
-            add_toast(session, f'Error deleting group {group_name}', 'error', True)
+            _toast_error(session, f'Error deleting group {group_name}', rs)
             return None
     except Exception as e:
         add_toast(session, f'Error deleting group {group_name}: {str(e)}', 'error', True)
@@ -969,7 +999,7 @@ def post(session, frm_data: dict):
             # Redirect to the group detail page for further configuration
             return RedirectResponse(url=f'/group/{group.group_name}', status_code=303)
         else:
-            add_toast(session, f'Error creating group {group_name}!', 'error', True)
+            _toast_error(session, f'Error creating group {group_name}', rs)
             return RedirectResponse(url='/groups', status_code=303)
     except Exception as e:
         add_toast(session, f'Error creating group: {str(e)}', 'error', True)
@@ -979,7 +1009,7 @@ def post(session, frm_data: dict):
 @rt('/group/add-user')
 def post(session, frm_data: dict):
     group = get_group(session)
-    user_name = frm_data['user-select'][1] if frm_data['user-select'] else None
+    user_name = _selected(frm_data, 'user-select')
     if user_name: group.users = set(group.users) | set([user_name])
     set_group(session, group)
     ls_id = frm_data['user_list_id']
@@ -998,17 +1028,91 @@ def post(session, frm_data: dict):
 @rt('/group/save-users')
 def post(session, group: RedshiftGroup):
     group = get_group(session)
-    if group.update_users(group.users, get_rs(session)):
+    rs = get_rs(session)
+    if group.update_users(group.users, rs):
+        group.users = set(RedshiftGroup.get_group_users(group.group_name, rs))
+        set_group(session, group)
         add_toast(session, 'Group users saved successfully!', 'success', True)
     else:
-        add_toast(session, 'Error saving group users!', 'error', True)
+        _toast_error(session, 'Error saving group users', rs)
+    return None
+
+
+# ===== Bulk & Default Privileges =====
+
+def _grantee_matches_session(session, frm_data):
+    """Bulk/default forms are fixed to the detail page's user/role;
+    refuse if the posted grantee is not the session's user/role."""
+    gtype = (frm_data.get('grantee_type') or '').upper()
+    gname = frm_data.get('grantee_name') or ''
+    if gtype == 'USER':
+        user = get_user(session)
+        return bool(user and user.user_name == gname)
+    if gtype == 'ROLE':
+        role = get_role(session)
+        return bool(role and role.role_name == gname)
+    return False
+
+
+@rt('/privileges/bulk')
+def post(session, frm_data: dict):
+    rs = get_rs(session)
+    if not _confirmed(frm_data):
+        add_toast(session, 'Bulk privilege change not confirmed!',
+                  'error', True)
+        return None
+    if not _grantee_matches_session(session, frm_data):
+        add_toast(session, 'Grantee does not match the open user/role!',
+                  'error', True)
+        return None
+    action = (frm_data.get('action') or '').upper()
+    ok = apply_bulk_privilege(
+        rs, action, frm_data.get('privilege_type') or '',
+        frm_data.get('scope') or '', _selected(frm_data, 'schema_name') or '',
+        frm_data.get('grantee_type') or '',
+        frm_data.get('grantee_name') or '')
+    if ok:
+        add_toast(session, f"Bulk {action} applied for "
+                           f"{frm_data.get('grantee_name')}!", 'success', True)
+    else:
+        _toast_error(session, f'Error applying bulk {action}', rs)
+    return None
+
+
+@rt('/privileges/default')
+def post(session, frm_data: dict):
+    rs = get_rs(session)
+    if not _confirmed(frm_data):
+        add_toast(session, 'Default privilege change not confirmed!',
+                  'error', True)
+        return None
+    if not _grantee_matches_session(session, frm_data):
+        add_toast(session, 'Grantee does not match the open user/role!',
+                  'error', True)
+        return None
+    action = (frm_data.get('action') or '').upper()
+    ok = apply_default_privileges(
+        rs, action, frm_data.get('privilege_type') or '',
+        _selected(frm_data, 'schema_name') or '',
+        frm_data.get('grantee_type') or '',
+        frm_data.get('grantee_name') or '',
+        owner_type=frm_data.get('owner_type') or 'USER',
+        owner_name=(frm_data.get('owner_name') or '').strip() or None,
+        object_kind=frm_data.get('object_kind') or 'TABLES')
+    if ok:
+        add_toast(session, f"Default privileges {action} applied for "
+                           f"{frm_data.get('grantee_name')}! Reload to "
+                           f"see the updated list.", 'success', True)
+    else:
+        _toast_error(session, f'Error applying default privileges '
+                              f'{action}', rs)
     return None
 
 # ===== End Routes =====
 
 if __name__ == '__main__':
     try:
-        serve()
+        serve(reload=_debug)
     except KeyboardInterrupt:
         pass
     finally:
