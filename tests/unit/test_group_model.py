@@ -61,15 +61,7 @@ class TestRedshiftGroupModel:
 class TestRedshiftGroupOperations:
     """Integration tests for group operations against the emulator."""
 
-    def test_get_all_returns_list(self):
-        """Test that get_all is a classmethod."""
-        assert hasattr(RedshiftGroup, 'get_all')
-        assert callable(RedshiftGroup.get_all)
 
-    def test_get_group_returns_group_or_none(self):
-        """Test that get_group is a classmethod."""
-        assert hasattr(RedshiftGroup, 'get_group')
-        assert callable(RedshiftGroup.get_group)
 
     def test_all_groups_from_seeded_db(self, seeded_db):
         """Test retrieving all groups from the seeded database."""
@@ -114,32 +106,10 @@ class TestRedshiftGroupOperations:
         member_names = [m[0] for m in members]
         assert 'user1' in member_names
 
-    def test_get_group_users_structure(self):
-        """Test that get_group_users method exists."""
-        assert hasattr(RedshiftGroup, 'get_group_users')
-        assert callable(RedshiftGroup.get_group_users)
 
-    def test_add_user_to_group_structure(self):
-        """Test that add_user method exists."""
-        group = RedshiftGroup(group_name="test_group")
-        assert hasattr(group, 'add_user')
-        assert callable(group.add_user)
 
-    def test_remove_user_from_group_structure(self):
-        """Test that remove_user method exists."""
-        group = RedshiftGroup(group_name="test_group")
-        assert hasattr(group, 'remove_user')
-        assert callable(group.remove_user)
 
-    def test_create_group_structure(self):
-        """Test that create_group method exists."""
-        assert hasattr(RedshiftGroup, 'create_group')
-        assert callable(RedshiftGroup.create_group)
 
-    def test_drop_group_structure(self):
-        """Test that drop_group method exists."""
-        assert hasattr(RedshiftGroup, 'drop_group')
-        assert callable(RedshiftGroup.drop_group)
 
     def test_user_group_membership_count(self, seeded_db):
         """Test that user-group memberships exist."""

@@ -19,8 +19,8 @@ RSMate is designed as a companion tool for data engineering professionals workin
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/yourusername/redshift-mate.git
-   cd redshift-mate
+   git clone https://github.com/kaungsithu/rs-mate.git
+   cd rs-mate
    ```
 
 2. Create a virtual environment:
@@ -29,22 +29,34 @@ RSMate is designed as a companion tool for data engineering professionals workin
    source venv/bin/activate  # On Windows: venv\Scripts\activate
    ```
 
-3. Install dependencies:
+3. Install dependencies (Python 3.11+):
    ```bash
-   pip install -r requirements.txt
+   pip install -r requirements-dev.txt   # runtime + test/lint tools
    ```
-   
-   This will install all required packages:
-   - python_fasthtml==0.12.4
-   - redshift_connector==2.1.5
-   - cryptography==44.0.2
-   - MonsterUI>=1.0.0
-   - requests>=2.28.0
+   Runtime pins live in `requirements.txt` (FastHTML, MonsterUI,
+   redshift-connector, cryptography) and are verified to install
+   and boot together — please don't bump one without re-verifying.
 
 4. Run the application:
    ```bash
-   python app.py
+   python app.py        # http://localhost:5001
    ```
+   Debug/live-reload are off by default; `RSMATE_DEBUG=1` enables
+   them for local development. See `.env.example` for all settings.
+
+5. Run the tests:
+   ```bash
+   pytest               # unit tests; integration tests skip
+                        # without an emulator
+   docker compose up -d # Postgres Redshift emulator on :5439
+   pytest               # full suite incl. integration tests
+   flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+   python scripts/benchmark_large_catalog.py  # perf regression check
+   ```
+   Note the emulator is Postgres: Redshift-only syntax is covered
+   by exact-SQL unit tests, not executed. New DDL/DCL paths need
+   both an exact-SQL test and, where the emulator supports it, an
+   execution test.
 
 ## Project Structure
 
@@ -52,24 +64,24 @@ The project follows a modular structure:
 
 ```
 rs-mate/
-├── app.py                  # Main application entry point
-├── requirements.txt        # Python dependencies
-├── components/             # UI components
-│   ├── __init__.py
-│   ├── common.py           # Common UI elements
-│   ├── database.py         # Database connection UI
-│   ├── role.py             # Role management UI
-│   └── user.py             # User management UI
-├── helpers/                # Helper functions
-│   ├── __init__.py
-│   └── session_helper.py   # Session management helpers
-└── redshift/               # Redshift interaction layer
-    ├── __init__.py
-    ├── database.py         # Database connection handling
-    ├── privilege.py        # Privilege management
-    ├── role.py             # Role operations
-    ├── sql_queries.py      # SQL query definitions
-    └── user.py             # User operations
+├── app.py                  # Routes / entry point
+├── middleware.py           # CSRF + session expiry (enforced per route)
+├── version.py              # __version__ (single source of truth)
+├── requirements.txt        # Runtime pins
+├── requirements-dev.txt    # + pytest/flake8/emulator client
+├── components/             # UI: common shell, user, role, group,
+│                           #   privileges, database connect
+├── helpers/                # Encrypted session storage
+├── redshift/               # Data layer
+│   ├── database.py         # Pool, execute, error recording
+│   ├── catalog.py          # Batched/paginated catalog queries
+│   ├── cache.py            # TTL metadata cache, write invalidation
+│   ├── privilege.py        # Bulk + default privileges, scoped diff
+│   ├── sanitize.py         # Identifier/keyword/numeric allowlists
+│   ├── sql_queries.py      # Catalog SQL
+│   └── user.py / role.py / group.py
+├── scripts/                # Large-catalog benchmark
+└── tests/                  # Unit (exact-SQL) + emulator integration
 ```
 
 ## Coding Guidelines

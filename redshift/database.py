@@ -1,25 +1,172 @@
-from ast import Tuple
 from dataclasses import dataclass, asdict, field
 from cryptography.fernet import Fernet
-from nbclient import execute
+import logging
 import redshift_connector
+import hashlib
 import json
 import os
+import queue
+import threading
 from typing import Optional
 from .sql_queries import *
+from redshift import cache as _metadata_cache
 
-# TODO: Add proper logging mechnism instead of prints
+logger = logging.getLogger(__name__)
+
+
+def record_error(rs, exc, context=None) -> str:
+    """Record a failure on the connection object and log it.
+
+    Model methods keep their bool/None return contract, but the reason
+    is no longer print-and-swallowed: it lands on ``rs.last_error`` so
+    the UI can toast the actual Redshift/validation message, and in
+    the server log with context. Returns the message.
+    """
+    msg = str(exc) or exc.__class__.__name__
+    if context:
+        msg = f"{context}: {msg}"
+    try:
+        rs.last_error = msg
+    except Exception:
+        pass
+    logger.error("%s", msg)
+    return msg
 
 redshift_connector.paramstyle = 'pyformat'
 
 
+class _ConnectionPool:
+    """Small thread-safe pool of redshift_connector connections.
+
+    Historically every query opened a brand-new connection (TLS + auth
+    handshake each time), which made pages with many catalog queries --
+    and clusters with many users/tables -- painfully slow. Connections
+    are now reused: checkout, run one statement, check back in. A
+    connection that errors is discarded rather than returned to the pool.
+    """
+
+    def __init__(self, connect_kwargs: dict, max_size: int):
+        self._connect_kwargs = connect_kwargs
+        self._max_size = max(1, max_size)
+        self._idle: "queue.Queue" = queue.Queue()
+        self._lock = threading.Lock()
+        self._created = 0          # live connections (idle + checked out)
+        self.connections_opened = 0  # cumulative, for perf tests/metrics
+
+    def _new_connection(self):
+        conn = redshift_connector.connect(**self._connect_kwargs)
+        with self._lock:
+            self._created += 1
+            self.connections_opened += 1
+        return conn
+
+    def checkout(self, timeout: float = 30.0):
+        try:
+            return self._idle.get_nowait()
+        except queue.Empty:
+            pass
+        with self._lock:
+            can_create = self._created < self._max_size
+        if can_create:
+            return self._new_connection()
+        # Pool exhausted: wait for another request to check one back in.
+        return self._idle.get(timeout=timeout)
+
+    def checkin(self, conn, healthy: bool = True):
+        if healthy:
+            try:
+                conn.rollback()  # end any open read transaction
+            except Exception:
+                healthy = False
+        if healthy:
+            self._idle.put(conn)
+        else:
+            with self._lock:
+                self._created -= 1
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close_all(self):
+        while True:
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                return
+            with self._lock:
+                self._created -= 1
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# Pools are class-level, keyed by connection identity, because Redshift
+# instances are rebuilt per request from the (encrypted) session.
+_pools: dict = {}
+_pools_lock = threading.Lock()
+
+
+def _pool_for(rs: "Redshift") -> _ConnectionPool:
+    pwd_fingerprint = hashlib.sha256((rs.pwd or '').encode()).hexdigest()
+    key = (rs.host, rs.port, rs.name, rs.user, pwd_fingerprint, rs.sslmode)
+    with _pools_lock:
+        pool = _pools.get(key)
+        if pool is None:
+            max_size = int(os.getenv('RSMATE_POOL_SIZE', '5'))
+            pool = _ConnectionPool(rs.connect_kwargs(), max_size=max_size)
+            _pools[key] = pool
+        return pool
+
+
+def close_all_pools():
+    """Close every pooled connection (shutdown/tests)."""
+    with _pools_lock:
+        pools = list(_pools.values())
+        _pools.clear()
+    for pool in pools:
+        pool.close_all()
+
+
+# SSL modes offered in the connect form. The driver defaults to
+# ssl=True/sslmode='verify-ca'; we make it explicit and configurable
+# instead of relying on the implicit default. 'disable' turns SSL off
+# entirely and exists only for local emulators/dev clusters.
+SSLMODES = ('verify-ca', 'verify-full', 'disable')
+DEFAULT_SSLMODE = 'verify-ca'
+
+
+def default_sslmode() -> str:
+    env = os.getenv('RSMATE_SSLMODE', '').strip().lower()
+    return env if env in SSLMODES else DEFAULT_SSLMODE
+
+
 @dataclass
-class Redshift: 
+class Redshift:
     host: Optional[str] = None
     port: Optional[int] = 5439
     name: str = 'dev'
     user: Optional[str] = None
     pwd: Optional[str] = None
+    sslmode: Optional[str] = None  # None -> env/default in __post_init__
+    # Last failure message for UI surfacing; never persisted to session.
+    last_error: Optional[str] = field(default=None, repr=False)
+
+    def __post_init__(self):
+        mode = (self.sslmode or '').strip().lower()
+        self.sslmode = mode if mode in SSLMODES else default_sslmode()
+
+    def connect_kwargs(self) -> dict:
+        """Kwargs for redshift_connector.connect, SSL explicit."""
+        kwargs = dict(host=self.host, port=self.port, database=self.name,
+                      user=self.user, password=self.pwd)
+        if self.sslmode == 'disable':
+            kwargs['ssl'] = False
+        else:
+            kwargs['ssl'] = True
+            kwargs['sslmode'] = self.sslmode
+        return kwargs
     # _password: bytes = field(default=b'', repr=False)
 
     # @property
@@ -39,54 +186,76 @@ class Redshift:
     @staticmethod
     def get_fernet() -> Fernet:
         env_key = 'RSMATE_FERNET_KEY'
-        # get fernet object with key from env var. key created if none 
-        if env_key in os.environ:
-            key = bytes.fromhex(os.environ.get(env_key))
-        else:
-            key = Fernet.generate_key()
-            os.environ[env_key] = key.hex()
+        # Get Fernet object with key from env var; create one if none is set.
+        # Accepts a standard Fernet key (urlsafe-base64, as generated by
+        # Fernet.generate_key() and documented in .env.example) and, for
+        # backwards compatibility, a hex-encoded key.
+        raw = os.environ.get(env_key, '').strip()
+        if raw:
+            try:
+                return Fernet(raw.encode())
+            except (ValueError, TypeError):
+                return Fernet(bytes.fromhex(raw))
+        key = Fernet.generate_key()
+        os.environ[env_key] = key.decode()
         return Fernet(key)
 
     def store_db_info(self, session):
-        session['dbinfo'] = Redshift.get_fernet().encrypt(json.dumps(asdict(self)).encode()).decode()
+        data = asdict(self)
+        data.pop('last_error', None)
+        session['dbinfo'] = Redshift.get_fernet().encrypt(json.dumps(data).encode()).decode()
 
-    def load_db_info(self, session):
+    @staticmethod
+    def load_db_info(session):
         try:
             return Redshift(**json.loads(Redshift.get_fernet().decrypt(session.get('dbinfo').encode()).decode()))
         except Exception as e:
-            print(e)
+            logger.error("Could not load connection info from session: %s", e)
             return None
 
-    def run_sql(self, query: str, args=None, fetch=True) -> Tuple | int | None:
+    def run_sql(self, query: str, args=None, fetch=True) -> list | int | None:
+        pool = _pool_for(self)
+        conn = None
         try:
-            with redshift_connector.connect(
-                host=self.host, port=self.port, database=self.name, user=self.user, password=self.pwd
-            ) as conn:
-                with conn.cursor() as cursor:
-                    cursor.execute(query, args=args)
-
-                    if fetch:
-                        results = cursor.fetchall()
-                        return results
-                    else:
-                        conn.commit()
-                        return cursor.rowcount
+            conn = pool.checkout()
+            with conn.cursor() as cursor:
+                cursor.execute(query, args=args)
+                if fetch:
+                    results = cursor.fetchall()
+                else:
+                    conn.commit()
+                    results = cursor.rowcount
+            pool.checkin(conn, healthy=True)
+            return results
         except Exception as e:
-            print(f"Database error: {e}")
-            return None 
+            if conn is not None:
+                pool.checkin(conn, healthy=False)
+            record_error(self, e, 'Database error')
+            return None
 
-    def execute_query(self, query: str, args=None) -> Tuple | None:
+    def execute_query(self, query: str, args=None) -> list | None:
+        self.last_error = None
         try:
             return self.run_sql(query, args, fetch=True)
         except Exception as e:
-            print(e)
-            return None 
+            record_error(self, e)
+            return None
 
     def execute_cmd(self, query: str, args=None) -> bool:
+        self.last_error = None
+        if not query or not query.strip():
+            # No-op statement (e.g. ALTER with no changes): success,
+            # and never send an empty string to the cluster.
+            return True
         try:
-            return self.run_sql(query, args, fetch=False) == -1
+            ok = self.run_sql(query, args, fetch=False) == -1
+            if ok:
+                # Any successful DDL/DCL invalidates cached catalog
+                # metadata for this connection (M6 cache).
+                _metadata_cache.invalidate(self)
+            return ok
         except Exception as e:
-            print(e)
+            record_error(self, e)
             return False
 
     def test_conn(self) -> bool:

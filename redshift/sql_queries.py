@@ -1,4 +1,8 @@
 # Static queries
+#
+# NOTE: queries are executed with pyformat parameters (%s placeholders),
+# so a literal percent sign in SQL must be written as %% (e.g. the
+# 'pg_%%' LIKE patterns below). A bare % crashes client-side formatting.
 
 """_summary_
 |     Column name | Data type | Description                                       |
@@ -151,7 +155,7 @@ GET_ROLE_PRIVILEGES = """
                         ON t.table_schema = p.namespace_name
                         AND t.table_name = p.relation_name
                     WHERE t.table_catalog = %s
-                      AND t.table_schema NOT LIKE 'pg_%' 
+                      AND t.table_schema NOT LIKE 'pg_%%' 
                       AND t.table_schema NOT LIKE 'information_schema'
                       AND t.table_schema <> 'public'
                       AND t.table_type IN ('BASE TABLE', 'VIEW')
@@ -172,7 +176,7 @@ GET_ROLE_PRIVILEGES = """
                         AND f.function_name = p.function_name
                     WHERE f.database_name = %s
                       AND f.function_type IN ('REGULAR FUNCTION', 'AGGREGATE FUNCTION', 'STORED PROCEDURE')
-                      AND f.schema_name NOT LIKE 'pg_%'
+                      AND f.schema_name NOT LIKE 'pg_%%'
                       AND f.schema_name NOT LIKE 'information_schema'
                       AND f.schema_name <> 'public'
                       AND identity_type = 'role'
@@ -193,7 +197,7 @@ GET_USER_PRIVILEGES_BY_NAME = """
                         ON t.table_schema = p.namespace_name
                         AND t.table_name = p.relation_name
                     WHERE t.table_catalog = %s
-                      AND t.table_schema NOT LIKE 'pg_%' 
+                      AND t.table_schema NOT LIKE 'pg_%%' 
                       AND t.table_schema NOT LIKE 'information_schema'
                       AND t.table_schema <> 'public'
                       AND t.table_type IN ('BASE TABLE', 'VIEW')
@@ -214,7 +218,7 @@ GET_USER_PRIVILEGES_BY_NAME = """
                         AND f.function_name = p.function_name
                     WHERE f.database_name = %s
                       AND f.function_type IN ('REGULAR FUNCTION', 'AGGREGATE FUNCTION', 'STORED PROCEDURE')
-                      AND f.schema_name NOT LIKE 'pg_%'
+                      AND f.schema_name NOT LIKE 'pg_%%'
                       AND f.schema_name NOT LIKE 'information_schema'
                       AND f.schema_name <> 'public'
                       AND identity_type = 'user'
@@ -224,7 +228,7 @@ GET_USER_PRIVILEGES_BY_NAME = """
 GET_ALL_SCHEMAS = """
                     SELECT schema_name 
                     FROM svv_all_schemas
-                    WHERE schema_name NOT LIKE 'pg_%' 
+                    WHERE schema_name NOT LIKE 'pg_%%' 
                       AND schema_name NOT LIKE 'information_schema'
                       AND schema_name <> 'public'
                       AND database_name = %s
@@ -295,3 +299,142 @@ GET_USER_PRIVILEGES = """
                         OR d.grantee_id     = %s
                         OR r.identity_id    = %s;
                     """
+
+GET_DEFAULT_PRIVILEGES = """
+                    SELECT
+                        schema_name,
+                        owner_name,
+                        grantee_name,
+                        grantee_type,
+                        privilege_type,
+                        admin_option
+                    FROM svv_default_privileges
+                    ORDER BY schema_name, owner_name, grantee_name,
+                             privilege_type;
+                """
+
+GET_DEFAULT_PRIVILEGES_BY_GRANTEE = """
+                    SELECT
+                        schema_name,
+                        owner_name,
+                        grantee_name,
+                        grantee_type,
+                        privilege_type,
+                        admin_option
+                    FROM svv_default_privileges
+                    WHERE grantee_name = %s
+                    ORDER BY schema_name, owner_name, privilege_type;
+                """
+
+# ===== M6: pagination, search, batched badges, batched relations =====
+# Search patterns are bound parameters (escaped in catalog.like_pattern);
+# LIMIT/OFFSET are bound too, so page size is server-enforced.
+
+GET_USERS_PAGE = """
+                    SELECT usesysid, usename, usesuper, usecreatedb,
+                           usecatupd, valuntil::timestamp::varchar,
+                           useconfig, useconnlimit
+                    FROM pg_user_info
+                    WHERE usename ILIKE %s ESCAPE '\\'
+                    ORDER BY usename
+                    LIMIT %s OFFSET %s;
+                """
+COUNT_USERS = """
+                    SELECT COUNT(*) FROM pg_user_info
+                    WHERE usename ILIKE %s ESCAPE '\\';
+                """
+GET_ROLES_PAGE = """
+                    SELECT role_id, role_name, role_owner FROM svv_roles
+                    WHERE role_name ILIKE %s ESCAPE '\\'
+                    ORDER BY role_name
+                    LIMIT %s OFFSET %s;
+                """
+COUNT_ROLES = """
+                    SELECT COUNT(*) FROM svv_roles
+                    WHERE role_name ILIKE %s ESCAPE '\\';
+                """
+GET_GROUPS_PAGE = """
+                    SELECT groname FROM pg_group
+                    WHERE groname ILIKE %s ESCAPE '\\'
+                    ORDER BY groname
+                    LIMIT %s OFFSET %s;
+                """
+COUNT_GROUPS = """
+                    SELECT COUNT(*) FROM pg_group
+                    WHERE groname ILIKE %s ESCAPE '\\';
+                """
+GET_SCHEMAS_PAGE = """
+                    SELECT schema_name FROM svv_all_schemas
+                    WHERE schema_name NOT LIKE 'pg_%%'
+                      AND schema_name NOT LIKE 'information_schema'
+                      AND schema_name <> 'public'
+                      AND database_name = %s
+                      AND schema_name ILIKE %s ESCAPE '\\'
+                    ORDER BY schema_name
+                    LIMIT %s OFFSET %s;
+                """
+COUNT_SCHEMAS = """
+                    SELECT COUNT(*) FROM svv_all_schemas
+                    WHERE schema_name NOT LIKE 'pg_%%'
+                      AND schema_name NOT LIKE 'information_schema'
+                      AND schema_name <> 'public'
+                      AND database_name = %s
+                      AND schema_name ILIKE %s ESCAPE '\\';
+                """
+
+# Batched badge lookups for one page of rows. {placeholders} is built
+# from the page size only (%s,%s,...); values stay bound parameters.
+GET_USER_GROUPS_BATCH = """
+                    SELECT u.usesysid, g.groname
+                    FROM pg_user u
+                    JOIN pg_group g ON u.usesysid = ANY(g.grolist)
+                    WHERE u.usesysid IN ({placeholders})
+                    ORDER BY g.groname;
+                """
+GET_USER_ROLES_BATCH = """
+                    SELECT user_id, role_name FROM svv_user_grants
+                    WHERE user_id IN ({placeholders})
+                    ORDER BY role_name;
+                """
+GET_ROLE_USERS_BATCH = """
+                    SELECT role_name, user_name FROM svv_user_grants
+                    WHERE role_name IN ({placeholders})
+                    ORDER BY user_name;
+                """
+GET_ROLE_NESTED_BATCH = """
+                    SELECT role_name, granted_role_name
+                    FROM svv_role_grants
+                    WHERE role_name IN ({placeholders})
+                    ORDER BY granted_role_name;
+                """
+GET_GROUP_USERS_BATCH = """
+                    SELECT g.groname, u.usename
+                    FROM pg_user u
+                    JOIN pg_group g ON u.usesysid = ANY(g.grolist)
+                    WHERE g.groname IN ({placeholders})
+                    ORDER BY u.usename;
+                """
+
+# One schema's relations in ONE query (was 4 queries x every schema).
+# Search + LIMIT keep a 10,000-table schema from flooding the page;
+# the object picker searches server-side for anything beyond the cap.
+GET_SCHEMA_RELATIONS = """
+                    SELECT table_schema, table_name,
+                           CASE WHEN table_type = 'BASE TABLE'
+                                THEN 'TABLE' ELSE 'VIEW' END
+                    FROM svv_tables
+                    WHERE table_catalog = %s AND table_schema = %s
+                      AND table_type IN ('BASE TABLE', 'VIEW')
+                      AND table_name ILIKE %s ESCAPE '\\'
+                    UNION ALL
+                    SELECT schema_name, function_name,
+                           CASE WHEN function_type = 'STORED PROCEDURE'
+                                THEN 'PROCEDURE' ELSE 'FUNCTION' END
+                    FROM svv_redshift_functions
+                    WHERE database_name = %s AND schema_name = %s
+                      AND function_type IN ('REGULAR FUNCTION',
+                          'AGGREGATE FUNCTION', 'STORED PROCEDURE')
+                      AND function_name ILIKE %s ESCAPE '\\'
+                    ORDER BY 3, 2
+                    LIMIT %s;
+                """

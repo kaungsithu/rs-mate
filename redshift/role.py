@@ -1,6 +1,9 @@
 import redshift.sql_queries as sql
-from redshift.database import Redshift
-from redshift.sanitize import validate_identifier
+from redshift.database import Redshift, record_error
+from redshift.sanitize import (
+    validate_identifier, validate_object_type,
+    validate_privilege_type, assert_not_system_role,
+)
 from dataclasses import dataclass, field
 from typing import Optional, List, Set
 
@@ -51,7 +54,7 @@ class RedshiftRole:
                 
             return roles
         except Exception as e:
-            print(f"Error getting all roles: {e}")
+            record_error(rs, e)
             return []
     
     @classmethod
@@ -86,7 +89,7 @@ class RedshiftRole:
             
             return role
         except Exception as e:
-            print(f"Error getting role {role_name}: {e}")
+            record_error(rs, e)
             return None
     
     @staticmethod
@@ -110,7 +113,7 @@ class RedshiftRole:
                     
             return role_users
         except Exception as e:
-            print(f"Error getting role users: {e}")
+            record_error(rs, e)
             return {}
     
     @staticmethod
@@ -129,7 +132,7 @@ class RedshiftRole:
             results = rs.execute_query(sql.GET_ROLE_USERS, (role_name,))
             return [row[0] for row in results] if results else []
         except Exception as e:
-            print(f"Error getting users for role {role_name}: {e}")
+            record_error(rs, e)
             return []
     
     @staticmethod
@@ -153,7 +156,7 @@ class RedshiftRole:
                     
             return role_nested_roles
         except Exception as e:
-            print(f"Error getting nested roles: {e}")
+            record_error(rs, e)
             return {}
     
     @staticmethod
@@ -172,7 +175,7 @@ class RedshiftRole:
             results = rs.execute_query(sql.GET_ROLE_NESTED_ROLES, (role_name,))
             return [row[0] for row in results] if results else []
         except Exception as e:
-            print(f"Error getting nested roles for role {role_name}: {e}")
+            record_error(rs, e)
             return []
     
     @staticmethod
@@ -204,7 +207,7 @@ class RedshiftRole:
                     
             return privileges
         except Exception as e:
-            print(f"Error getting privileges for role {role_name}: {e}")
+            record_error(rs, e)
             return []
     
     @classmethod
@@ -220,7 +223,7 @@ class RedshiftRole:
             RedshiftRole object or None if creation failed
         """
         try:
-            # Validate and sanitize role name
+            assert_not_system_role(role_name)
             role = validate_identifier(role_name)
 
             # Create role SQL
@@ -233,7 +236,7 @@ class RedshiftRole:
                 return cls(role_name=role_name)
             return None
         except (ValueError, Exception) as e:
-            print(f"Error creating role {role_name}: {e}")
+            record_error(rs, e)
             return None
     
     def delete(self, rs: Redshift) -> bool:
@@ -249,9 +252,12 @@ class RedshiftRole:
         try:
             # Check if role is granted to any users
             if self.users:
+                record_error(rs, ValueError(
+                    f"Role {self.role_name} is granted to "
+                    f"{len(self.users)} user(s); revoke it first"))
                 return False
 
-            # Validate and sanitize role name
+            assert_not_system_role(self.role_name)
             role = validate_identifier(self.role_name)
 
             # Delete role SQL
@@ -260,7 +266,7 @@ class RedshiftRole:
             # Execute SQL
             return rs.execute_cmd(delete_sql)
         except (ValueError, Exception) as e:
-            print(f"Error deleting role {self.role_name}: {e}")
+            record_error(rs, e)
             return False
     
     def add_nested_role(self, nested_role_name: str, rs: Redshift) -> bool:
@@ -276,6 +282,8 @@ class RedshiftRole:
         """
         try:
             # Validate and sanitize role names
+            assert_not_system_role(nested_role_name)
+            assert_not_system_role(self.role_name)
             nested_role = validate_identifier(nested_role_name)
             current_role = validate_identifier(self.role_name)
 
@@ -290,7 +298,7 @@ class RedshiftRole:
 
             return success
         except (ValueError, Exception) as e:
-            print(f"Error adding nested role {nested_role_name} to {self.role_name}: {e}")
+            record_error(rs, e)
             return False
     
     def remove_nested_role(self, nested_role_name: str, rs: Redshift) -> bool:
@@ -306,6 +314,8 @@ class RedshiftRole:
         """
         try:
             # Validate and sanitize role names
+            assert_not_system_role(nested_role_name)
+            assert_not_system_role(self.role_name)
             nested_role = validate_identifier(nested_role_name)
             current_role = validate_identifier(self.role_name)
 
@@ -320,7 +330,7 @@ class RedshiftRole:
 
             return success
         except (ValueError, Exception) as e:
-            print(f"Error removing nested role {nested_role_name} from {self.role_name}: {e}")
+            record_error(rs, e)
             return False
     
     def update_nested_roles(self, new_nested_roles: set, rs: Redshift) -> bool:
@@ -352,7 +362,7 @@ class RedshiftRole:
                     
             return True
         except Exception as e:
-            print(f"Error updating nested roles for {self.role_name}: {e}")
+            record_error(rs, e)
             return False
     
     def grant_privilege(self, schema_name: str, object_name: str, object_type: str,
@@ -372,10 +382,11 @@ class RedshiftRole:
         """
         try:
             # Validate and sanitize identifiers
+            assert_not_system_role(self.role_name)
             schema = validate_identifier(schema_name)
             obj_name = validate_identifier(object_name)
-            obj_type = validate_identifier(object_type)
-            priv_type = validate_identifier(privilege_type)
+            obj_type = validate_object_type(object_type)
+            priv_type = validate_privilege_type(privilege_type)
             role = validate_identifier(self.role_name)
 
             # Grant privilege SQL
@@ -402,7 +413,7 @@ class RedshiftRole:
 
             return success
         except (ValueError, Exception) as e:
-            print(f"Error granting privilege to {self.role_name}: {e}")
+            record_error(rs, e)
             return False
     
     def revoke_privilege(self, schema_name: str, object_name: str, object_type: str,
@@ -422,10 +433,11 @@ class RedshiftRole:
         """
         try:
             # Validate and sanitize identifiers
+            assert_not_system_role(self.role_name)
             schema = validate_identifier(schema_name)
             obj_name = validate_identifier(object_name)
-            obj_type = validate_identifier(object_type)
-            priv_type = validate_identifier(privilege_type)
+            obj_type = validate_object_type(object_type)
+            priv_type = validate_privilege_type(privilege_type)
             role = validate_identifier(self.role_name)
 
             # Revoke privilege SQL
@@ -451,5 +463,5 @@ class RedshiftRole:
 
             return success
         except (ValueError, Exception) as e:
-            print(f"Error revoking privilege from {self.role_name}: {e}")
+            record_error(rs, e)
             return False
