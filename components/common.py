@@ -101,7 +101,7 @@ def MainLayout(*c, nav_btns=True, active_btn=None, session=None, **kwargs):
     if nav_btns:
         body = Div(
             mk_sidebar(active_btn),
-            Div(mk_topbar(active_btn),
+            Div(mk_topbar(active_btn, session=session),
                 Div(*c, id='app-area'), cls='rs-main'),
             cls='rs-shell')
     else:
@@ -135,11 +135,21 @@ def mk_sidebar(active_btn=None):
         cls='rs-sidebar', id='nav-bar')
 
 
-def mk_topbar(active_btn=None):
+def mk_topbar(active_btn=None, session=None):
     titles = {'users': 'Users', 'roles': 'Roles', 'groups': 'Groups'}
+    identity = ''
+    if session is not None:
+        try:
+            from redshift.database import Redshift
+            rs = Redshift.load_db_info(session)
+            if rs is not None:
+                identity = rs.identity_label()
+        except Exception:
+            identity = ''
     return Div(
-        H2(titles.get(active_btn or 'users', 'RSMate'),
-           style='margin:0;font-weight:800'),
+        Div(H2(titles.get(active_btn or 'users', 'RSMate'),
+               style='margin:0;font-weight:800'),
+            P(identity, cls=TextPresets.muted_sm) if identity else ''),
         Button(UkIcon('moon'), ' Theme', onclick='rsToggleTheme()',
                cls=ButtonT.default, title='Toggle dark / light'),
         cls='rs-topbar')

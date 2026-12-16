@@ -83,12 +83,15 @@ def get(session):
 def post(session, rs: Redshift):
     session.clear()
     init_session(session)
-    if not (rs.host and rs.port and rs.name and rs.user and rs.pwd):
-        add_toast(session, 'All connection fields are required!', 'error', True)
+    problems = rs.validation_problems()
+    if problems:
+        add_toast(session, ' '.join(problems), 'error', True)
         return RedirectResponse('/', status_code=303)
 
     if not rs.test_conn():
-        add_toast(session, 'There was a problem connecting to Redshift!', 'error', True)
+        # Surface the real reason (e.g. IAM: no AWS credentials in
+        # this environment) instead of a generic failure.
+        _toast_error(session, 'Could not connect to Redshift', rs)
         return RedirectResponse('/', status_code=303)
 
     set_rs(session, rs)

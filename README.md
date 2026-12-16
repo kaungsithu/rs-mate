@@ -31,6 +31,9 @@ I'm hoping RSMate to be a companion tool for *data engineers* working with Amazo
 - **Password Reset**: Reset a user's password from their detail page (with confirmation)
 - **Bulk Privileges**: Grant/revoke a whole schema or all tables in a schema in one statement
 - **Default Privileges**: View and manage `ALTER DEFAULT PRIVILEGES` so future tables/functions inherit access automatically
+- **IAM authentication**: connect with temporary credentials minted
+  from the environment's AWS identity — no stored DB password
+  (provisioned + Serverless; password auth remains as fallback)
 - **Honest errors + confirmations**: destructive actions ask first (UI dialog + server-side check), and failures show the actual Redshift/validation message instead of a generic error
 
 
@@ -116,6 +119,82 @@ Once the application is running:
   system roles (`sys:*`) cannot be modified, enforced server-side
 - For production use, host in the same **VPC** as your Redshift cluster
 
+## 🔑 IAM authentication
+
+On the connect form, switch **Authentication** to *IAM (no
+password)* when the environment RSMate runs in has an AWS identity:
+an EC2/ECS/EKS instance or task role, `AWS_ACCESS_KEY_ID`/
+`AWS_SECRET_ACCESS_KEY`, or an AWS profile (`AWS_PROFILE`, including
+SSO after `aws sso login`). RSMate mints short-lived database
+credentials (15-60 minutes) and re-mints them transparently before
+expiry, so long sessions keep working. **No database password is
+stored**, temporary credentials are never logged, and IAM
+connections always use SSL. If no AWS credentials or region can be
+found, connecting fails with a message saying what to fix — RSMate
+never silently falls back to password authentication.
+
+Fill in **one** of:
+
+- **Cluster identifier** (provisioned), or
+- **Workgroup name** (Serverless),
+
+plus the **AWS region** (or set `AWS_DEFAULT_REGION`). Optional:
+**DbUser**, an **IAM role to assume**, credential duration, and
+auto-create for a named DbUser (provisioned only).
+
+How the database user is chosen:
+
+- **DbUser left blank** (recommended): the user is derived from the
+  IAM identity (`IAM:<user>` / `IAMR:<role>`) via
+  `GetClusterCredentialsWithIAM` (provisioned) or
+  `redshift-serverless:GetCredentials` (Serverless). Group
+  membership then follows the IAM role: a role named e.g.
+  `rsmate-admins` maps to the database group of the same name, so
+  grant privileges to that group once and every identity assuming
+  the role inherits them.
+- **DbUser filled in** (provisioned only): classic
+  `GetClusterCredentials`, optionally auto-creating that user.
+
+> **IAM auth does not grant database privileges.** It only proves
+> who you are. The mapped database user (or its group) still needs
+> the privileges RSMate requires — superuser to manage users and
+> roles. Create/grant that once as an admin, e.g. make the
+> `IAMR:<role>` user a superuser, or put it in a group that has
+> what it needs.
+
+The identity RSMate runs as (or the role it assumes) needs
+permission to mint credentials, scoped to the one cluster/workgroup
+and database user. Provisioned example:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RSMateProvisioned",
+      "Effect": "Allow",
+      "Action": [
+        "redshift:GetClusterCredentialsWithIAM",
+        "redshift:GetClusterCredentials"
+      ],
+      "Resource": [
+        "arn:aws:redshift:ap-southeast-1:123456789012:cluster:my-cluster",
+        "arn:aws:redshift:ap-southeast-1:123456789012:dbname:my-cluster/dev",
+        "arn:aws:redshift:ap-southeast-1:123456789012:dbuser:my-cluster/IAMR:rsmate"
+      ]
+    }
+  ]
+}
+```
+
+Serverless equivalent: allow `redshift-serverless:GetCredentials`
+on the workgroup ARN
+(`arn:aws:redshift-serverless:ap-southeast-1:123456789012:workgroup/<workgroup-id>`).
+If you use **IAM role to assume**, the base identity also needs
+`sts:AssumeRole` on that role, and the policy above goes on the
+assumed role.
+
+
 ## ⚡ Performance on large clusters
 
 RSMate is built for clusters with tons of users and tables:
@@ -152,9 +231,10 @@ reproduce with `python scripts/benchmark_large_catalog.py`):
 - **Schema caps**: a schema tab shows the first 300 relations;
   search narrows server-side beyond that. Object pickers cap at 100
   options and name pickers at 50, both with server-side search.
-- **Authentication**: database username/password only — no IAM/SSO
-  yet. The connecting user needs superuser privileges to manage
-  users and roles.
+- **Authentication**: database username/password, or IAM temporary
+  credentials (see IAM authentication above). App-level SSO login
+  is not included. The connecting user needs superuser privileges
+  to manage users and roles either way.
 - **Not yet**: datashares, privilege-hierarchy graphs, relation
   dependency visualization, multi-cluster connections.
 - **Verification status**: v1.0.0 is verified against the Postgres
@@ -168,6 +248,7 @@ reproduce with `python scripts/benchmark_large_catalog.py`):
 - [MonsterUI](https://github.com/monster-ui/monster-ui) - A modern UI component library for creating responsive web applications
 - [Redshift Connector](https://github.com/aws/amazon-redshift-python-driver) - Official Amazon Redshift Python driver for database connectivity
 - [Cryptography](https://cryptography.io/en/latest/) - Provides cryptographic recipes and primitives for secure data handling
+- [boto3](https://boto3.amazonaws.com/v1/documentation/api/latest/index.html) - AWS SDK, used only to mint IAM temporary credentials
 
 
 ## 🔮 Future Development
@@ -206,7 +287,7 @@ and tables — with tests proving the generated SQL is correct.
       (tag applied after merge + real-cluster verification)
 
 Later ideas: graphical views of privilege hierarchies, database
-relation dependency visualization, datashares, IAM/SSO.
+relation dependency visualization, datashares, app-level SSO login.
 
 ## 🤝 Contributing
 

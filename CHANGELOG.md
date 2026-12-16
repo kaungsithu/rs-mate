@@ -19,6 +19,16 @@ SQL is correct.
 
 ### Added
 
+- **IAM authentication**: connect to provisioned clusters
+  (`GetClusterCredentialsWithIAM`, or classic
+  `GetClusterCredentials` with an explicit DbUser/auto-create) and
+  Serverless workgroups (`redshift-serverless:GetCredentials`) with
+  temporary credentials minted from the environment's AWS identity
+  — no stored DB password, transparent refresh before expiry in
+  the connection pool, optional role assumption, SSL always on,
+  and honest errors (never a silent password fallback) when the
+  environment has no AWS credentials. Password auth unchanged.
+
 - **Password reset** from the user detail page, with Redshift
   password-rule validation and typed confirmation.
 - **Bulk privileges**: grant/revoke a whole schema or all tables in
