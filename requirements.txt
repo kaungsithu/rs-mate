@@ -4,3 +4,4 @@ cryptography==44.0.2
 python-fasthtml==0.15.3
 redshift_connector==2.1.5
 MonsterUI==1.0.48
+boto3==1.45.1  # IAM authentication (temporary Redshift credentials)

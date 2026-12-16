@@ -10,6 +10,10 @@ import threading
 from typing import Optional
 from .sql_queries import *
 from redshift import cache as _metadata_cache
+from redshift.iam_auth import (
+    AUTH_MODES, DEFAULT_DURATION_SECONDS, IAMConfig,
+    IAMCredentialProvider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +49,11 @@ class _ConnectionPool:
     connection that errors is discarded rather than returned to the pool.
     """
 
-    def __init__(self, connect_kwargs: dict, max_size: int):
+    def __init__(self, connect_kwargs, max_size: int):
+        # dict (password auth) or zero-arg callable returning fresh
+        # kwargs (IAM auth: re-mints temporary credentials when the
+        # cached ones near expiry, so new physical connections in a
+        # long session never present an expired password).
         self._connect_kwargs = connect_kwargs
         self._max_size = max(1, max_size)
         self._idle: "queue.Queue" = queue.Queue()
@@ -54,7 +62,10 @@ class _ConnectionPool:
         self.connections_opened = 0  # cumulative, for perf tests/metrics
 
     def _new_connection(self):
-        conn = redshift_connector.connect(**self._connect_kwargs)
+        kwargs = (self._connect_kwargs()
+                  if callable(self._connect_kwargs)
+                  else self._connect_kwargs)
+        conn = redshift_connector.connect(**kwargs)
         with self._lock:
             self._created += 1
             self.connections_opened += 1
@@ -108,14 +119,30 @@ _pools: dict = {}
 _pools_lock = threading.Lock()
 
 
+# IAM credential providers are class-level for the same reason as
+# pools: the cache must survive per-request Redshift rebuilds.
+_iam_providers: dict = {}
+
+
+def _iam_provider_for(rs: "Redshift") -> IAMCredentialProvider:
+    key = rs.identity_key()
+    with _pools_lock:
+        provider = _iam_providers.get(key)
+        if provider is None:
+            provider = IAMCredentialProvider(rs.iam_config())
+            _iam_providers[key] = provider
+        return provider
+
+
 def _pool_for(rs: "Redshift") -> _ConnectionPool:
-    pwd_fingerprint = hashlib.sha256((rs.pwd or '').encode()).hexdigest()
-    key = (rs.host, rs.port, rs.name, rs.user, pwd_fingerprint, rs.sslmode)
+    key = rs.identity_key()
     with _pools_lock:
         pool = _pools.get(key)
         if pool is None:
             max_size = int(os.getenv('RSMATE_POOL_SIZE', '5'))
-            pool = _ConnectionPool(rs.connect_kwargs(), max_size=max_size)
+            # Callable, not a snapshot: IAM kwargs are re-minted as
+            # temporary credentials near expiry.
+            pool = _ConnectionPool(rs.connect_kwargs, max_size=max_size)
             _pools[key] = pool
         return pool
 
@@ -125,6 +152,7 @@ def close_all_pools():
     with _pools_lock:
         pools = list(_pools.values())
         _pools.clear()
+        _iam_providers.clear()
     for pool in pools:
         pool.close_all()
 
@@ -150,23 +178,114 @@ class Redshift:
     user: Optional[str] = None
     pwd: Optional[str] = None
     sslmode: Optional[str] = None  # None -> env/default in __post_init__
+    # IAM auth (auth_mode='iam'): connect with temporary credentials
+    # minted from the environment's AWS identity; no DB password is
+    # stored. All fields below are non-secret configuration.
+    auth_mode: str = 'password'
+    aws_region: Optional[str] = None
+    cluster_id: Optional[str] = None       # provisioned
+    workgroup_name: Optional[str] = None   # serverless
+    iam_role_arn: Optional[str] = None     # optional role to assume
+    iam_db_user: Optional[str] = None      # optional explicit DbUser
+    auto_create_user: bool = False
+    duration_seconds: int = DEFAULT_DURATION_SECONDS
     # Last failure message for UI surfacing; never persisted to session.
     last_error: Optional[str] = field(default=None, repr=False)
 
     def __post_init__(self):
         mode = (self.sslmode or '').strip().lower()
         self.sslmode = mode if mode in SSLMODES else default_sslmode()
+        auth = (self.auth_mode or 'password').strip().lower()
+        self.auth_mode = auth if auth in AUTH_MODES else 'password'
+        for attr in ('aws_region', 'cluster_id', 'workgroup_name',
+                     'iam_role_arn', 'iam_db_user'):
+            value = getattr(self, attr)
+            setattr(self, attr, value.strip() or None
+                    if isinstance(value, str) else value)
+        # Form checkboxes/numbers may arrive as strings.
+        self.auto_create_user = self.auto_create_user in (
+            True, 'true', 'on', 'yes', '1', 1)
+        try:
+            self.duration_seconds = int(self.duration_seconds)
+        except (TypeError, ValueError):
+            self.duration_seconds = DEFAULT_DURATION_SECONDS
+        if self.auth_mode == 'iam':
+            # Temporary credentials must never travel unencrypted,
+            # and no password is kept around in IAM mode.
+            if self.sslmode == 'disable':
+                self.sslmode = DEFAULT_SSLMODE
+            self.pwd = None
+
+    @property
+    def is_iam(self) -> bool:
+        return self.auth_mode == 'iam'
+
+    def iam_config(self) -> IAMConfig:
+        return IAMConfig(
+            region=self.aws_region, cluster_id=self.cluster_id,
+            workgroup_name=self.workgroup_name,
+            role_arn=self.iam_role_arn, db_user=self.iam_db_user,
+            auto_create_user=self.auto_create_user,
+            duration_seconds=self.duration_seconds, db_name=self.name)
+
+    def validation_problems(self) -> list:
+        """Connect-form problems, in plain language. Empty = ready."""
+        problems = []
+        if not (self.host and self.port and self.name):
+            problems.append(
+                'Host, port and database are required.')
+        if self.is_iam:
+            problems.extend(self.iam_config().validate())
+        elif not (self.user and self.pwd):
+            problems.append(
+                'Username and password are required for password '
+                'authentication.')
+        return problems
+
+    def identity_key(self) -> tuple:
+        """Pool/provider identity; never contains a raw password."""
+        if self.is_iam:
+            return ('iam', self.host, self.port, self.name,
+                    self.aws_region, self.cluster_id,
+                    self.workgroup_name, self.iam_role_arn,
+                    self.iam_db_user, self.auto_create_user,
+                    self.duration_seconds, self.sslmode)
+        pwd_fingerprint = hashlib.sha256(
+            (self.pwd or '').encode()).hexdigest()
+        return ('password', self.host, self.port, self.name, self.user,
+                pwd_fingerprint, self.sslmode)
 
     def connect_kwargs(self) -> dict:
-        """Kwargs for redshift_connector.connect, SSL explicit."""
+        """Kwargs for redshift_connector.connect, SSL explicit.
+
+        In IAM mode this mints (or reuses cached) temporary
+        credentials; IAMAuthError propagates with operator guidance
+        and is never converted into a password attempt.
+        """
+        if self.is_iam:
+            creds = _iam_provider_for(self).credentials()
+            user, password = creds.db_user, creds.db_password
+        else:
+            user, password = self.user, self.pwd
         kwargs = dict(host=self.host, port=self.port, database=self.name,
-                      user=self.user, password=self.pwd)
+                      user=user, password=password)
         if self.sslmode == 'disable':
             kwargs['ssl'] = False
         else:
             kwargs['ssl'] = True
             kwargs['sslmode'] = self.sslmode
         return kwargs
+
+    def identity_label(self) -> str:
+        """One-line 'who am I connected as' for the UI."""
+        if not self.is_iam:
+            return self.user or ''
+        provider = _iam_providers.get(self.identity_key())
+        creds = provider.cached if provider else None
+        if creds is None:
+            return 'IAM'
+        expiry = creds.expiration.strftime('%H:%M UTC')
+        return f'IAM · {creds.db_user} · credentials to {expiry}'
     # _password: bytes = field(default=b'', repr=False)
 
     # @property
@@ -208,7 +327,11 @@ class Redshift:
     @staticmethod
     def load_db_info(session):
         try:
-            return Redshift(**json.loads(Redshift.get_fernet().decrypt(session.get('dbinfo').encode()).decode()))
+            data = json.loads(Redshift.get_fernet().decrypt(
+                session.get('dbinfo').encode()).decode())
+            known = {f for f in Redshift.__dataclass_fields__}
+            return Redshift(**{k: v for k, v in data.items()
+                               if k in known})
         except Exception as e:
             logger.error("Could not load connection info from session: %s", e)
             return None
